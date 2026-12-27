@@ -476,16 +476,16 @@ const JARVIS_ACKS = [
   "Go ahead, sir.",
 ];
 const FRIEREN_ACKS = [
-  "...Hm? Yes?",
-  "I'm here.",
-  "What is it?",
-  "Go ahead.",
+  ["...Hm? Yes?", "…ん？なあに？"],
+  ["I'm here.", "ここにいるよ。"],
+  ["What is it?", "どうしたの？"],
+  ["Go ahead.", "どうぞ、話して。"],
 ];
 const MAOMAO_ACKS = [
-  "...Hm? Need a tonic?",
-  "Yes, what is it?",
-  "I'm listening.",
-  "What's the mystery?",
+  ["...Hm? Need a tonic?", "…ふうん、薬でも必要なの？"],
+  ["Yes, what is it?", "何、どうしたの？"],
+  ["I'm listening.", "聞いてるわよ。"],
+  ["What's the mystery?", "何か不思議なことでもあった？"],
 ];
 
 function stripWakePhrase(text, regex) {
@@ -1118,15 +1118,20 @@ async function processSpokenAudio(chunks, wasManual) {
       followUpUntil = 0;
       conversationActive = false;
       updateMicUI();
+      const who = jarvisHit ? "jarvis" : maomaoHit ? "maomao" : frierenHit ? "frieren" : activePersona;
       const line =
-        jarvisHit || activePersona === "jarvis"
+        who === "jarvis"
           ? "Anytime, sir. Standing by."
-          : maomaoHit || activePersona === "maomao"
+          : who === "maomao"
           ? "...Very well. I'll be sorting my herbs."
           : "...Alright. I'll be right here.";
+      const jpLine =
+        who === "maomao"
+          ? "…そう。じゃあ、薬草の整理でもしてるわ。"
+          : "…わかった。ここにいるね。";
       setBubble(line, "neutral");
       triggerAction("nod", 1.6);
-      if (voiceEnabled) speakReply(line);
+      if (voiceEnabled) speakSubtitled(line, jpLine, "neutral");
       return;
     }
 
@@ -1164,15 +1169,17 @@ async function processSpokenAudio(chunks, wasManual) {
 
     if (!promptText) {
       playChime("wake");
-      const greet =
-        activePersona === "jarvis"
-          ? pickRandom(JARVIS_ACKS)
-          : activePersona === "maomao"
-          ? pickRandom(MAOMAO_ACKS)
-          : pickRandom(FRIEREN_ACKS);
-      setBubble(greet, "happy");
-      triggerAction("nod", 1.6);
-      if (voiceEnabled) speakReply(greet);
+      if (activePersona === "jarvis") {
+        const greet = pickRandom(JARVIS_ACKS);
+        setBubble(greet, "happy");
+        triggerAction("nod", 1.6);
+        if (voiceEnabled) speakReply(greet);
+      } else {
+        const [greetEn, greetJp] = pickRandom(activePersona === "maomao" ? MAOMAO_ACKS : FRIEREN_ACKS);
+        setBubble(greetEn, "happy");
+        triggerAction("nod", 1.6);
+        if (voiceEnabled) speakSubtitled(greetEn, greetJp, "neutral");
+      }
       return;
     }
 
@@ -1564,6 +1571,20 @@ function getTimeOfDayGreeting(persona) {
   return "...Mmn, hey, Lindo. Quiet night.";
 }
 
+function getTimeOfDayGreetingJp(persona) {
+  const hr = new Date().getHours();
+  if (persona === "maomao") {
+    if (hr >= 5 && hr < 12) return "…ふぁあ。おはよう、リンド。まだお茶も飲んでないのに。";
+    if (hr >= 12 && hr < 18) return "…こんにちは。意外と悪くない昼寝だったわ。";
+    if (hr >= 18) return "…こんばんは、リンド。静かで調合日和ね。";
+    return "…ふうん、起きてるのね、リンド。静かな夜だわ。";
+  }
+  if (hr >= 5 && hr < 12) return "…おはよう、リンド。次はあと5分だけ寝かせて。";
+  if (hr >= 12 && hr < 18) return "…こんにちは、リンド。お昼寝しすぎたかな。";
+  if (hr >= 18) return "…こんばんは、リンド。もうすっかり暗くなったね。";
+  return "…ん、リンド。静かな夜だね。";
+}
+
 function exitSleepMode(announce = true) {
   if (!isSleepMode) return;
   isSleepMode = false;
@@ -1628,7 +1649,7 @@ function exitSleepMode(announce = true) {
       const line = getTimeOfDayGreeting(activePersona);
       setBubble(line, "sleepy", false);
       triggerAction("wave", 2.0);
-      if (voiceEnabled) speakReply(line, undefined, "sleepy");
+      if (voiceEnabled) speakSubtitled(line, getTimeOfDayGreetingJp(activePersona), "sleepy");
     }
   }
 }
@@ -3427,7 +3448,7 @@ function updateVrm(dt, elapsed) {
         const line = getTimeOfDayGreeting(activePersona);
         setBubble(line, "sleepy", false);
         showFrierenReaction("^_^", 2.8, activePersona === "maomao" ? "#2e6b54" : "#2d7d72");
-        if (voiceEnabled) speakReply(line, undefined, "sleepy");
+        if (voiceEnabled) speakSubtitled(line, getTimeOfDayGreetingJp(activePersona), "sleepy");
       }
 
       if (t >= WAKE_UP_DURATION) {
@@ -4534,20 +4555,20 @@ btnSwap.addEventListener("click", async () => {
     applyPersonaTheme("maomao");
     await loadExternalModel(cachedMaomaoModel.fileUrl, cachedMaomaoModel.name);
     if (isSleepMode) enterSleepMode(false);
-    else if (voiceEnabled) speakReply("...Oh, need an apothecary?", undefined, "neutral");
+    else if (voiceEnabled) speakSubtitled("...Oh, need an apothecary?", "…ふうん、薬屋に御用かしら？", "neutral");
   } else {
     stopSpeaking();
     applyPersonaTheme("frieren");
     if (cachedAutoModel) {
       await loadExternalModel(cachedAutoModel.fileUrl, cachedAutoModel.name);
       if (isSleepMode) enterSleepMode(false);
-      else if (voiceEnabled) speakReply("...Back again. Ready for another quiet spell?", undefined, "neutral");
+      else if (voiceEnabled) speakSubtitled("...Back again. Ready for another quiet spell?", "…戻ったよ。また静かな時間を過ごそうか。", "neutral");
     } else {
       useBuiltinAvatar();
       if (isSleepMode) enterSleepMode(false);
       else {
         setBubble("...Back again. Ready for another quiet spell?", "neutral");
-        if (voiceEnabled) speakReply("...Back again. Ready for another quiet spell?", undefined, "neutral");
+        if (voiceEnabled) speakSubtitled("...Back again. Ready for another quiet spell?", "…戻ったよ。また静かな時間を過ごそうか。", "neutral");
       }
     }
   }
@@ -4571,11 +4592,17 @@ btnClear.addEventListener("click", async () => {
   const clearLine =
     activePersona === "jarvis"
       ? "Memory banks cleared, sir. Starting a fresh session."
+      : activePersona === "maomao"
+      ? "...Where were we? Ah, a fresh page in the notes."
       : "...Where were we? Ah, a fresh page in the grimoire.";
+  const clearJp =
+    activePersona === "maomao"
+      ? "…どこまで話したかしら。まあ、新しく書き直しましょう。"
+      : "…どこまで話したかな。まあ、新しいページにしよう。";
   setBubble(clearLine, "neutral");
   triggerAction("nod", 1.6);
   playChime("nod");
-  if (voiceEnabled) speakReply(clearLine, undefined, "neutral");
+  if (voiceEnabled) speakSubtitled(clearLine, clearJp, "neutral");
 });
 
 btnLoadModel.addEventListener("click", async () => {
@@ -4960,7 +4987,7 @@ async function executeSlashCommand(cmdName) {
     triggerAction("kiss", 2.4);
     if (jarvisCore) jarvisCore.showReaction("♥", 2.8, "#ff4f9a");
     else showFrierenReaction("♥", 2.8, "#d95c88");
-    if (voiceEnabled) speakReply(line, undefined, "love");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ん、投げキッス。調子に乗らないでね。" : "…ちゅ。あんまり慣れないでね。", "love");
     return true;
   }
   if (c === "wink") {
@@ -4970,7 +4997,7 @@ async function executeSlashCommand(cmdName) {
     triggerAction("wink", 2.2);
     if (jarvisCore) jarvisCore.showReaction("^_~", 2.4, "#ffcf5c");
     else showFrierenReaction("^_~", 2.4, "#2d7d72");
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…こういうのかしら。" : "…こんな感じ？", "happy");
     return true;
   }
   if (c === "smirk") {
@@ -4980,7 +5007,7 @@ async function executeSlashCommand(cmdName) {
     triggerAction("smirk", 2.4);
     if (jarvisCore) jarvisCore.showReaction("¬‿¬", 2.4, "#ffb84d");
     else showFrierenReaction("¬‿¬", 2.4, "#2d7d72");
-    if (voiceEnabled) speakReply(line, undefined, "smug");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ふふん、造作もないわ。" : "…ふふっ、簡単だったね。", "smug");
     return true;
   }
   if (c === "smile") {
@@ -4994,7 +5021,7 @@ async function executeSlashCommand(cmdName) {
     triggerAction("nod", 1.8);
     if (jarvisCore) jarvisCore.showReaction("^_^", 2.5, "#ffcf5c");
     else showFrierenReaction("^_^", 2.5, "#2d7d72");
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…まあ、会えて悪くないわ。" : "…ここにいてくれて嬉しいよ。", "happy");
     return true;
   }
   if (c === "jump") {
@@ -5002,7 +5029,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Hopping, sir." : "...Boing.";
     setBubble(line, "excited", false);
     triggerAction("jump", 2.0);
-    if (voiceEnabled) speakReply(line, undefined, "excited");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ほら、跳んだわよ。" : "…ぴょん。", "excited");
     return true;
   }
   if (c === "pout") {
@@ -5010,7 +5037,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "I am not sulking, sir." : "...Hmph.";
     setBubble(line, "pout", false);
     triggerAction("pout", 2.6);
-    if (voiceEnabled) speakReply(line, undefined, "pout");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ふん、別に怒ってないわ。" : "…むう。", "pout");
     return true;
   }
   if (c === "dance") {
@@ -5018,7 +5045,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Engaging celebratory groove." : "...Okay, just a little sway.";
     setBubble(line, "happy", false);
     triggerAction("dance", 3.4);
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…まあ、少しだけならね。" : "…少しだけなら、ね。", "happy");
     return true;
   }
   if (c === "dj") {
@@ -5026,7 +5053,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "DJ mode online — dropping the deck, sir." : "...DJ time. Hands on the deck.";
     setBubble(line, "vibing", false);
     triggerAction("dj_time", 4.6);
-    if (voiceEnabled) speakReply(line, undefined, "excited");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ふうん、悪くないリズムね。" : "…DJタイム。いい感じだね。", "excited");
     return true;
   }
   if (c === "hype" || c === "hiphop") {
@@ -5034,7 +5061,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Bars detected. Engaging hip-hop protocol, sir." : "...Yeah, this beat hits.";
     setBubble(line, "hype", false);
     triggerAction("hype", 4.2);
-    if (voiceEnabled) speakReply(line, undefined, "hype");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…この音、案外悪くないわ。" : "…うん、このビートいいね。", "hype");
     return true;
   }
   if (c === "headbang") {
@@ -5042,7 +5069,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Cranking audio gains — headbang engaged, sir." : "...Alright, crank it up.";
     setBubble(line, "excited", false);
     triggerAction("headbang", 3.8);
-    if (voiceEnabled) speakReply(line, undefined, "excited");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…首が痛くなりそうだけど、まあいいわ。" : "…よし、もっと上げて。", "excited");
     return true;
   }
   if (c === "sway") {
@@ -5050,7 +5077,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Switching to smooth groove, sir." : "...Nice and mellow.";
     setBubble(line, "chill", false);
     triggerAction("sway", 4.4);
-    if (voiceEnabled) speakReply(line, undefined, "chill");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…落ち着く曲ね。" : "…心地いいリズムだね。", "chill");
     return true;
   }
   if (c === "rainbow") {
@@ -5058,7 +5085,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Full spectrum engaged, sir." : "...Ooh, shiny.";
     setBubble(line, "excited", false);
     triggerAction("rainbow", 3.5);
-    if (voiceEnabled) speakReply(line, undefined, "excited");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…毒々しくて綺麗ね。" : "…わあ、きらきら。", "excited");
     return true;
   }
   if (c === "spin") {
@@ -5066,7 +5093,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Spinning up, sir." : "Whee... okay, dizzy.";
     setBubble(line, "happy", false);
     triggerAction("spin", 2.2);
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…目が回るじゃない。" : "…ちょっと目が回るかも。", "happy");
     return true;
   }
   if (c === "wave") {
@@ -5074,7 +5101,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Hello there, sir." : "...Oh, hey.";
     setBubble(line, "happy", false);
     triggerAction("wave", 2.2);
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ああ、どうも。" : "…あ、やっほー。", "happy");
     return true;
   }
   if (c === "peace") {
@@ -5082,7 +5109,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Peace sign deployed, sir." : "...Peace.";
     setBubble(line, "happy", false);
     triggerAction("peace", 4.0);
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…はい、ピース。" : "…ピース。", "happy");
     return true;
   }
   if (c === "pose") {
@@ -5090,7 +5117,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Striking a pose, sir." : "...Like this?";
     setBubble(line, "proud", false);
     triggerAction("pose", 4.0);
-    if (voiceEnabled) speakReply(line, undefined, "proud");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…これで満足かしら？" : "…こんな感じ？", "proud");
     return true;
   }
   if (c === "shoot") {
@@ -5098,7 +5125,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Bang, sir." : "...Bang.";
     setBubble(line, "smug", false);
     triggerAction("shoot", 4.0);
-    if (voiceEnabled) speakReply(line, undefined, "smug");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ばんっ。毒針じゃないから安心しなさい。" : "…ばんっ。", "smug");
     return true;
   }
   if (c === "show") {
@@ -5106,7 +5133,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Displaying full projection." : "...Want a better look?";
     setBubble(line, "happy", false);
     triggerAction("show", 4.5);
-    if (voiceEnabled) speakReply(line, undefined, "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…よく見たいのかしら？" : "…よく見たい？", "happy");
     return true;
   }
   if (c === "clap") {
@@ -5114,7 +5141,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Well done, sir." : "...Not bad at all.";
     setBubble(line, "excited", false);
     triggerAction("clap", 3.2);
-    if (voiceEnabled) speakReply(line, undefined, "excited");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…なるほど、悪くないわね。" : "…うん、なかなかいいね。", "excited");
     return true;
   }
   if (c === "bye") {
@@ -5174,7 +5201,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Running full holographic scan." : "...Zoltraak? Just kidding.";
     setBubble(line, isJarvis ? "thinking" : "proud", false);
     triggerAction(isJarvis ? "scan" : "cast", 2.6);
-    if (voiceEnabled) speakReply(line, undefined, isJarvis ? "thinking" : "proud");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…調合開始ね。冗談よ。" : "…ゾルトラーク？なんてね。", isJarvis ? "thinking" : "proud");
     return true;
   }
   if (c === "shy") {
@@ -5182,7 +5209,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Oh, you're making my circuits blush, sir." : "...Stop looking at me like that.";
     setBubble(line, "shy", false);
     triggerAction("tilt", 2.2);
-    if (voiceEnabled) speakReply(line, undefined, "shy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…何よ、ジロジロ見ないで。" : "…そんなにじっと見ないでよ。", "shy");
     return true;
   }
   if (c === "surprised") {
@@ -5190,7 +5217,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Whoa — didn't expect that!" : "...Wait, seriously?";
     setBubble(line, "surprised", false);
     triggerAction("bounce", 2.0);
-    if (voiceEnabled) speakReply(line, undefined, "surprised");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…えっ、本当に？" : "…え、本当に？", "surprised");
     return true;
   }
   if (c === "sad") {
@@ -5198,7 +5225,7 @@ async function executeSlashCommand(cmdName) {
     const line = isJarvis ? "Diagnostics indicate mild gloom, sir." : "...Well, that's disappointing.";
     setBubble(line, "sad", false);
     triggerAction("sleep", 2.4);
-    if (voiceEnabled) speakReply(line, undefined, "sad");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…やれやれ、がっかりだわ。" : "…ちょっと残念だな。", "sad");
     return true;
   }
   if (c === "sleep" || c === "nap") {
@@ -5630,9 +5657,13 @@ setInterval(async () => {
         activePersona === "jarvis"
           ? `Lindo, battery is down to ${bat.percent}%. I suggest plugging in shortly.`
           : `...Hey, battery's at ${bat.percent}%. Better plug in before I fall asleep.`;
+      const jpLine =
+        activePersona === "maomao"
+          ? `…ねえ、充電が残り${bat.percent}パーセントよ。倒れる前に繋ぎなさい。`
+          : `…ねえ、バッテリーが${bat.percent}パーセントだよ。寝ちゃう前に充電してね。`;
       setBubble(line, "surprised", false);
       triggerAction(activePersona === "jarvis" ? "pulse" : "tilt", 2.2);
-      if (voiceEnabled) speakReply(line);
+      if (voiceEnabled) speakSubtitled(line, jpLine, "surprised");
     } else if (bat && bat.charging) {
       lowBatWarned = false;
     }
