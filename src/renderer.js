@@ -269,7 +269,12 @@ const personaVoicesMap = {
 function wantsJapaneseVoice() {
   if (activePersona === "jarvis") return false;
   const v = personaVoicesMap[activePersona] || currentVoiceName || "";
-  return /^ja-JP/i.test(v);
+  return (
+    /^ja-JP/i.test(v) ||
+    v.startsWith("voicevox:") ||
+    v === "gemini-design:maomao" ||
+    v === "gemini-replicated:maomao"
+  );
 }
 
 function speakSubtitled(enText, jpText, moodHint, fallbackLang) {
@@ -6130,10 +6135,10 @@ for (const [persona, sel] of [
     if (persona === activePersona) {
       currentVoiceName = voiceId;
       stopSpeaking();
-      if (/^ja-JP/i.test(voiceId)) {
+      if (/^ja-JP/i.test(voiceId) || voiceId.startsWith("voicevox:") || voiceId === "gemini-design:maomao" || voiceId === "gemini-replicated:maomao") {
         speakReply(
           persona === "maomao"
-            ? "へえ、この声にするのね。悪くないわ。"
+            ? "ふうん、この声にするのかしら。まあ、悪くはないけどね。"
             : "この声、どうかな。悪くないと思うよ。",
           "ja",
           "neutral"
@@ -6158,10 +6163,10 @@ window.frierenAPI.onVoiceChange((voiceId, targetPersona) => {
     currentVoiceName = voiceId;
     stopSpeaking();
     setBubble(`Switched voice to ${voiceId}. How does it sound?`, "neutral");
-    if (/^ja-JP/i.test(voiceId)) {
+    if (/^ja-JP/i.test(voiceId) || voiceId.startsWith("voicevox:") || voiceId === "gemini-design:maomao" || voiceId === "gemini-replicated:maomao") {
       speakReply(
         who === "maomao"
-          ? "へえ、この声でいい？まあ、悪くないわね。"
+          ? "ふうん、この声でいいのかしら。まあ、悪くはないわ。"
           : "この声、どうかな。悪くないと思うよ。",
         "ja",
         "neutral"

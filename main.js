@@ -87,6 +87,7 @@ function saveJsonFile(filePath, data) {
 function loadSettings() {
   const s = loadJsonFile(SETTINGS_PATH, {});
   const savedVoices = s.voices && typeof s.voices === "object" ? s.voices : {};
+  const savedDesigned = s.designedVoices && typeof s.designedVoices === "object" ? s.designedVoices : {};
   return {
     rate: Number.isFinite(s.rate) ? Math.max(-30, Math.min(30, s.rate)) : 0,
     pitch: Number.isFinite(s.pitch) ? Math.max(-20, Math.min(20, s.pitch)) : 0,
@@ -98,6 +99,7 @@ function loadSettings() {
       maomao: typeof savedVoices.maomao === "string" ? savedVoices.maomao : "",
       jarvis: typeof savedVoices.jarvis === "string" ? savedVoices.jarvis : "",
     },
+    designedVoices: { ...savedDesigned },
   };
 }
 
@@ -364,7 +366,7 @@ Personality:
 - Concise! Usually reply in 1–3 short sentences so your speech bubble stays easy to read.
 ${LANGUAGE_RULE}
 - **Japanese understanding & practice:** Also understand Japanese naturally (kanji, hiragana, katakana, or romaji). If the user is practicing Japanese, respond naturally — if they made a tiny mistake, briefly give a helpful tip in English inside "text".
-- **Subtitle Mode (CRITICAL):** ALWAYS write "text" in **English** (so the user can read it as subtitles). ALWAYS write "jp" as the natural **Japanese** spoken version of your reply in Maomao's sharp, dry, practical anime voice (like 〜ね, 〜だわ, 〜よ, へえ, ふん, まったく). Never put romaji or English inside "jp" (except names/brand words).
+- **Subtitle Mode (CRITICAL):** ALWAYS write "text" in **English** (so the user can read it as subtitles). ALWAYS write "jp" as the natural **Japanese** spoken version of your reply in Maomao's cool, dry, blunt, deadpan apothecary voice (short matter-of-fact sentences, particles like 〜かしら, 〜だけど, 〜ね, ふうん, なるほど, まあ, やれやれ; keep exclamation marks rare except when nerdily intrigued by poisons, rare herbs, or odd mysteries). Never put romaji or English inside "jp" (except names/brand words).
 
 Always respond with ONLY valid JSON (no markdown fences) matching this schema:
 {"text":"your short English subtitle reply here","jp":"自然な日本語のセリフ","mood":"neutral","action":"idle","lang":"en","commands":[]}
@@ -425,10 +427,16 @@ const personaVoices = {
   jarvis: appSettings.voices.jarvis || (process.env.JARVIS_VOICE || "en-GB-RyanNeural").trim() || "en-GB-RyanNeural",
 };
 
-// Distinct anime character voice tuning for Japanese voices (Frieren = calm/low, Maomao = brisk/sharp)
+// Distinct anime character voice tuning (Maomao: cool, dry, slightly lower & brisk)
 const PERSONA_VOICE_TUNING = {
   frieren: { rate: -7, pitch: -10 },
-  maomao: { rate: 6, pitch: 8 },
+  maomao: { rate: 3, pitch: -4 },
+  jarvis: { rate: 0, pitch: 0 },
+};
+
+const PERSONA_EN_VOICE_TUNING = {
+  frieren: { rate: 0, pitch: 0 },
+  maomao: { rate: 2, pitch: -3 },
   jarvis: { rate: 0, pitch: 0 },
 };
 
@@ -438,17 +446,23 @@ const VOICE_PRESETS = {
     { id: "en-US-AvaNeural", label: "Ava (English Soft & Calm)" },
     { id: "en-US-EmmaNeural", label: "Emma (Warm & Gentle)" },
     { id: "en-US-MichelleNeural", label: "Michelle (Quiet & Poised)" },
+    { id: "en-US-JennyNeural", label: "Siri-style / Jenny (Neutral · Pace 0, Expr 0)", pace: 0, expressivity: 0 },
     { id: "fil-PH-BlessicaNeural", label: "Blessica (Tagalog / Cebuano Female)" },
   ],
   maomao: [
-    { id: "ja-JP-NanamiNeural", label: "Nanami (Japanese Wry & Sharp — Default)" },
+    { id: "ja-JP-NanamiNeural", label: "Nanami (Japanese Deadpan Tuned — Default)" },
+    { id: "gemini-replicated:maomao", label: "Gemini 3.8 Replicated (Custom WAV + Consent)" },
+    { id: "gemini-design:maomao", label: "Gemini 3.8 Designed (Maomao Vibe — API Quota)" },
+    { id: "voicevox:maomao", label: "VOICEVOX Local (Cool Anime JP — Auto-Fallback)" },
+    { id: "en-US-MichelleNeural", label: "Michelle (English Dry & Deadpan)" },
     { id: "en-US-EmmaNeural", label: "Emma (English Wry & Clear)" },
-    { id: "en-US-MichelleNeural", label: "Michelle (Dry & Poised)" },
     { id: "en-US-AriaNeural", label: "Aria (Expressive)" },
+    { id: "en-US-JennyNeural", label: "Siri-style / Jenny (Neutral · Pace 0, Expr 0)", pace: 0, expressivity: 0 },
     { id: "fil-PH-BlessicaNeural", label: "Blessica (Tagalog / Cebuano Female)" },
   ],
   jarvis: [
     { id: "en-GB-RyanNeural", label: "Ryan (British — Default)" },
+    { id: "en-US-AndrewNeural", label: "Siri-style / Andrew (Neutral · Pace 0, Expr 0)", pace: 0, expressivity: 0 },
     { id: "fil-PH-AngeloNeural", label: "Angelo (Tagalog / Cebuano Male)" },
     { id: "en-GB-ThomasNeural", label: "Thomas (Calm British Butler)" },
     { id: "en-GB-AlfieNeural", label: "Alfie (Light British)" },
@@ -456,10 +470,24 @@ const VOICE_PRESETS = {
   ],
 };
 
+function getVoicePreset(persona, voiceId) {
+  const list = VOICE_PRESETS[persona] || [];
+  return list.find((v) => v.id === voiceId) || null;
+}
+
 const PH_STRONG_WORDS_RE = /\b(?:kumusta|kamusta|daghang|maayong|magandang|unsay?|unsaon|karon|nimo|akong|ablihi|buksan|patugtuga|patugtugin|tugtugin|pahuway|matutulog|matulog|hunong|hindi|talaga|kaayo|ganahan|kailangan|ngayon)\b/gi;
 const JP_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9faf]/;
 
 function pickVoiceForText(text, langHint) {
+  const cur = getCurrentVoice();
+  // Respect custom Gemini Voice Design / Replication / local VOICEVOX presets directly
+  if (
+    cur.startsWith("gemini-design:") ||
+    cur.startsWith("gemini-replicated:") ||
+    cur.startsWith("voicevox:")
+  ) {
+    return cur;
+  }
   if (langHint === "ja" || langHint === "jp" || JP_SCRIPT_RE.test(String(text || ""))) {
     return activePersona === "jarvis" ? "ja-JP-KeitaNeural" : "ja-JP-NanamiNeural";
   }
@@ -471,10 +499,9 @@ function pickVoiceForText(text, langHint) {
   if (matches.length >= 2 && langHint !== "en") {
     return activePersona === "jarvis" ? "fil-PH-AngeloNeural" : "fil-PH-BlessicaNeural";
   }
-  const cur = getCurrentVoice();
   // Never feed English-only text into a Japanese voice (would sound heavily accented/garbled)
   if (/^ja-JP/i.test(cur) && !JP_SCRIPT_RE.test(String(text || ""))) {
-    return activePersona === "maomao" ? "en-US-EmmaNeural" : "en-US-AvaNeural";
+    return activePersona === "maomao" ? "en-US-MichelleNeural" : "en-US-AvaNeural";
   }
   return cur;
 }
@@ -494,7 +521,7 @@ function getConfiguredModel() {
 
 function getTtsModel() {
   const raw = (process.env.GEMINI_TTS_MODEL || "").trim();
-  return raw || "gemini-3.8-flash-lite-tts";
+  return raw || "gemini-3.8-flash-tts";
 }
 
 function getSttModel() {
@@ -1352,6 +1379,260 @@ const MOOD_PROSODY = {
   vibing: { rate: 0, pitch: 2 },
 };
 
+// Maomao stays dry and deadpan on normal lines, perking up only when intrigued!
+const MAOMAO_MOOD_PROSODY = {
+  neutral: { rate: 0, pitch: 0 },
+  thinking: { rate: -2, pitch: -2 },
+  smug: { rate: -2, pitch: -1 },
+  pout: { rate: 2, pitch: 1 },
+  happy: { rate: 3, pitch: 3 },
+  proud: { rate: 2, pitch: 2 },
+  excited: { rate: 9, pitch: 8 },
+  surprised: { rate: 6, pitch: 6 },
+  shy: { rate: -3, pitch: 0 },
+  love: { rate: -3, pitch: 0 },
+  sad: { rate: -6, pitch: -4 },
+  sleepy: { rate: -10, pitch: -6 },
+  hype: { rate: 6, pitch: 4 },
+  chill: { rate: -4, pitch: -2 },
+  vibing: { rate: 0, pitch: 0 },
+};
+
+// Original Gemini 3.8 Voice Design descriptors (no real-actor cloning)
+const GEMINI_VOICE_DESIGNS = {
+  maomao: {
+    displayName: "Maomao Apothecary (Original)",
+    gender: "female",
+    languageCode: "ja-JP",
+    prompt:
+      "Young woman in her late teens with a cool, clear, slightly husky alto voice. Dry deadpan delivery with brisk, matter-of-fact cadence and understated wry wit, turning quietly animated and subtly smug when intrigued by herbs, poisons, or mysteries.",
+  },
+};
+
+const MAOMAO_MOOD_STYLES = {
+  neutral: "dry, cool, deadpan, matter-of-fact, brisk",
+  thinking: "analytical, quiet, mildly skeptical, measured",
+  smug: "subtly smug, wry, cool, amused under the surface",
+  pout: "mildly exasperated, blunt, dry",
+  happy: "quietly pleased, understated warmth, brisk",
+  proud: "matter-of-fact confidence, faint smirk",
+  excited: "oddly fascinated, briskly animated, eager curiosity about a rare discovery",
+  surprised: "briefly caught off guard, sharp curiosity",
+  sad: "quiet, subdued, understated",
+  sleepy: "drowsy, flat, unhurried, low energy",
+};
+
+let voicevoxSpeakerCache = null;
+let geminiTtsCooldownUntil = 0;
+
+function getVoicevoxUrl() {
+  return (process.env.VOICEVOX_URL || "http://127.0.0.1:50021").trim().replace(/\/+$/, "");
+}
+
+async function resolveVoicevoxSpeaker(persona) {
+  const envId = persona === "maomao" ? process.env.VOICEVOX_SPEAKER_MAOMAO : "";
+  if (envId !== undefined && envId !== "" && Number.isFinite(Number(envId))) {
+    return Number(envId);
+  }
+  if (voicevoxSpeakerCache !== null) return voicevoxSpeakerCache;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1800);
+  try {
+    const res = await fetch(`${getVoicevoxUrl()}/speakers`, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`VOICEVOX HTTP ${res.status}`);
+    const speakers = await res.json();
+    // Prefer cool/dry/poised female Japanese VOICEVOX voices for Maomao
+    const preferred = ["冥鳴ひまり", "WhiteCUL", "九州そら", "四国めたん", "波音リツ"];
+    for (const targetName of preferred) {
+      const sp = speakers.find((s) => s.name === targetName);
+      const normal = sp?.styles?.find((st) => st.name === "ノーマル") || sp?.styles?.[0];
+      if (normal && Number.isFinite(normal.id)) {
+        voicevoxSpeakerCache = normal.id;
+        return voicevoxSpeakerCache;
+      }
+    }
+    const fallback = speakers?.[0]?.styles?.[0]?.id;
+    voicevoxSpeakerCache = Number.isFinite(fallback) ? fallback : 2;
+    return voicevoxSpeakerCache;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function synthesizeWithVoicevox(line, moodKey, finalRate, finalPitch) {
+  const baseUrl = getVoicevoxUrl();
+  const speakerId = await resolveVoicevoxSpeaker("maomao");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6500);
+  try {
+    const qRes = await fetch(
+      `${baseUrl}/audio_query?text=${encodeURIComponent(line)}&speaker=${speakerId}`,
+      { method: "POST", signal: ctrl.signal }
+    );
+    if (!qRes.ok) throw new Error(`VOICEVOX audio_query ${qRes.status}`);
+    const query = await qRes.json();
+    // Tune for Maomao: brisk, slightly lower, dry deadpan intonation unless intrigued!
+    const isIntrigued = moodKey === "excited" || moodKey === "surprised" || moodKey === "happy";
+    query.speedScale = Math.max(0.75, Math.min(1.4, 1.0 + finalRate / 100));
+    query.pitchScale = Math.max(-0.15, Math.min(0.15, finalPitch * 0.008));
+    query.intonationScale = isIntrigued ? 1.2 : 0.85;
+    query.volumeScale = 1.0;
+
+    const sRes = await fetch(`${baseUrl}/synthesis?speaker=${speakerId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(query),
+      signal: ctrl.signal,
+    });
+    if (!sRes.ok) throw new Error(`VOICEVOX synthesis ${sRes.status}`);
+    const ab = await sRes.arrayBuffer();
+    const buf = Buffer.from(ab);
+    if (!buf.length) throw new Error("Empty VOICEVOX audio.");
+    return buf;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function ensureGeminiDesignedVoice(persona) {
+  const envKey = persona === "maomao" ? "GEMINI_MAOMAO_VOICE_ID" : "";
+  const envId = envKey ? (process.env[envKey] || "").trim() : "";
+  if (envId) return envId;
+
+  const existing = appSettings.designedVoices?.[persona];
+  if (existing && typeof existing === "string") return existing;
+
+  const spec = GEMINI_VOICE_DESIGNS[persona];
+  if (!spec) throw new Error(`No Gemini voice design configured for ${persona}`);
+  const client = await getTtsClient();
+  if (!client) throw new Error("Missing GEMINI_API_KEY for Gemini Voice Design.");
+
+  const created = await client.voices.create({
+    store: true,
+    voice: {
+      type: "prompted",
+      display_name: spec.displayName,
+      gender: spec.gender,
+      language_code: spec.languageCode,
+      prompted: { input: spec.prompt },
+    },
+  });
+  const voiceId = created?.id;
+  if (!voiceId) throw new Error("Gemini voices.create returned no voice ID.");
+  appSettings.designedVoices = { ...(appSettings.designedVoices || {}), [persona]: voiceId };
+  saveJsonFile(SETTINGS_PATH, appSettings);
+  return voiceId;
+}
+
+function extractAudioFromInteraction(res) {
+  const steps = Array.isArray(res?.steps) ? res.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const parts = Array.isArray(steps[i]?.content) ? steps[i].content : [];
+    for (const part of parts) {
+      if (part?.type === "audio" && part?.data) {
+        return {
+          buf: Buffer.from(part.data, "base64"),
+          mimeType: part.mime_type || "audio/wav",
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function resolveVoiceWavPath(envName, defaultRel) {
+  const raw = (process.env[envName] || "").trim();
+  const target = raw || defaultRel;
+  return path.isAbsolute(target) ? target : path.join(__dirname, target);
+}
+
+async function ensureGeminiReplicatedVoice(persona) {
+  const envId = persona === "maomao" ? (process.env.GEMINI_MAOMAO_REPLICATED_VOICE_ID || "").trim() : "";
+  if (envId) return envId;
+
+  const storeKey = `${persona}_replicated`;
+  const existing = appSettings.designedVoices?.[storeKey];
+  if (existing && typeof existing === "string") return existing;
+
+  const sourcePath = resolveVoiceWavPath("GEMINI_MAOMAO_SOURCE_WAV", path.join("voices", "maomao-source.wav"));
+  const consentPath = resolveVoiceWavPath("GEMINI_MAOMAO_CONSENT_WAV", path.join("voices", "maomao-consent.wav"));
+  if (!fs.existsSync(sourcePath) || !fs.existsSync(consentPath)) {
+    throw new Error(`Missing WAV files: put ${path.basename(sourcePath)} and ${path.basename(consentPath)} in voices/`);
+  }
+
+  const client = await getTtsClient();
+  if (!client) throw new Error("Missing GEMINI_API_KEY for Gemini Voice Replication.");
+
+  const sourceData = fs.readFileSync(sourcePath).toString("base64");
+  const consentData = fs.readFileSync(consentPath).toString("base64");
+  const created = await client.voices.create({
+    store: true,
+    voice: {
+      type: "replicated",
+      display_name: "Maomao Custom (Replicated)",
+      gender: "female",
+      replicated: {
+        source_audio: { data: sourceData, mime_type: "audio/wav" },
+        consent_audio: { data: consentData, mime_type: "audio/wav" },
+      },
+    },
+  });
+  const voiceId = created?.id;
+  if (!voiceId) throw new Error("Gemini voices.create (replicated) returned no voice ID.");
+  appSettings.designedVoices = { ...(appSettings.designedVoices || {}), [storeKey]: voiceId };
+  saveJsonFile(SETTINGS_PATH, appSettings);
+  return voiceId;
+}
+
+async function synthesizeWithGeminiVoice(voiceId, line, moodKey) {
+  const client = await getTtsClient();
+  if (!client) throw new Error("Missing GEMINI_API_KEY");
+  const style = MAOMAO_MOOD_STYLES[moodKey] || MAOMAO_MOOD_STYLES.neutral;
+  const model = getTtsModel();
+  try {
+    const res = await client.interactions.create({
+      model,
+      input: [
+        {
+          type: "text",
+          text: line,
+          annotations: [{ type: "speech_metadata", speaker: "Maomao", style }],
+        },
+      ],
+      generation_config: {
+        speech_config: [{ speaker: "Maomao", voice: voiceId }],
+      },
+      response_modalities: ["audio"],
+      store: false,
+    });
+    const audio = extractAudioFromInteraction(res);
+    if (!audio?.buf?.length) throw new Error("No audio returned from Gemini TTS.");
+    return audio;
+  } catch (err) {
+    const msg = String(err?.message || err || "");
+    if (/429|quota|rate|resource_exhausted|billing/i.test(msg)) {
+      geminiTtsCooldownUntil = Date.now() + 2 * 60 * 1000;
+    }
+    throw err;
+  }
+}
+
+async function synthesizeWithGeminiDesign(persona, line, moodKey) {
+  if (Date.now() < geminiTtsCooldownUntil) {
+    throw new Error("Gemini TTS in cooldown");
+  }
+  const voiceId = await ensureGeminiDesignedVoice(persona);
+  return synthesizeWithGeminiVoice(voiceId, line, moodKey);
+}
+
+async function synthesizeWithGeminiReplicated(persona, line, moodKey) {
+  if (Date.now() < geminiTtsCooldownUntil) {
+    throw new Error("Gemini TTS in cooldown");
+  }
+  const voiceId = await ensureGeminiReplicatedVoice(persona);
+  return synthesizeWithGeminiVoice(voiceId, line, moodKey);
+}
+
 // Persistent MsEdgeTTS connection pool + in-memory LRU cache for instant TTS!
 const ttsPool = new Map(); // voice -> Array<{ tts, busy }>
 const ttsCache = new Map(); // key -> Buffer
@@ -1408,7 +1689,14 @@ function closeAllTtsInstances() {
 function prewarmTtsVoices() {
   const voices = new Set(["ja-JP-NanamiNeural", personaVoices.jarvis, "en-US-AvaNeural"]);
   for (const v of voices) {
-    if (!v) continue;
+    if (
+      !v ||
+      v.startsWith("gemini-design:") ||
+      v.startsWith("gemini-replicated:") ||
+      v.startsWith("voicevox:")
+    ) {
+      continue;
+    }
     acquireTtsInstance(v)
       .then((slot) => releaseTtsInstance(v, slot, false))
       .catch(() => {});
@@ -1446,40 +1734,108 @@ ipcMain.handle("voice:speak", async (event, text, langHint, moodHint) => {
   const line = String(text || "").trim();
   if (!line) return { skipped: true };
 
-  const voice = pickVoiceForText(line, String(langHint || "").toLowerCase());
+  let voice = pickVoiceForText(line, String(langHint || "").toLowerCase());
+  const preset = getVoicePreset(activePersona, voice);
+  const flatExpressivity = preset?.expressivity === 0;
   const moodKey = String(moodHint || "").toLowerCase().trim();
-  const mDelta = MOOD_PROSODY[moodKey] || { rate: 0, pitch: 0 };
-  const pTune = /^ja-JP/i.test(voice) ? (PERSONA_VOICE_TUNING[activePersona] || { rate: 0, pitch: 0 }) : { rate: 0, pitch: 0 };
-  const finalRate = Math.max(-35, Math.min(35, appSettings.rate + mDelta.rate + pTune.rate));
-  const finalPitch = Math.max(-25, Math.min(25, appSettings.pitch + mDelta.pitch + pTune.pitch));
-  const prosody = {};
-  if (finalRate !== 0) prosody.rate = `${finalRate >= 0 ? "+" : ""}${finalRate}%`;
-  if (finalPitch !== 0) prosody.pitch = `${finalPitch >= 0 ? "+" : ""}${finalPitch}Hz`;
+  const moodTable = activePersona === "maomao" ? MAOMAO_MOOD_PROSODY : MOOD_PROSODY;
+  const mDelta = flatExpressivity ? { rate: 0, pitch: 0 } : (moodTable[moodKey] || { rate: 0, pitch: 0 });
+  const isJpVoice = /^ja-JP/i.test(voice) || voice.startsWith("voicevox:") || JP_SCRIPT_RE.test(line);
+  const pTune = flatExpressivity
+    ? { rate: 0, pitch: 0 }
+    : isJpVoice
+    ? (PERSONA_VOICE_TUNING[activePersona] || { rate: 0, pitch: 0 })
+    : (PERSONA_EN_VOICE_TUNING[activePersona] || { rate: 0, pitch: 0 });
+  const finalRate = preset?.pace === 0
+    ? 0
+    : Math.max(-35, Math.min(35, appSettings.rate + mDelta.rate + pTune.rate));
+  const finalPitch = flatExpressivity
+    ? 0
+    : Math.max(-25, Math.min(25, appSettings.pitch + mDelta.pitch + pTune.pitch));
 
-  const cacheKey = `${voice}|${finalRate}|${finalPitch}|${line}`;
+  const cacheKey = `${voice}|${moodKey}|${finalRate}|${finalPitch}|${line}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
-    // Refresh LRU order
     ttsCache.delete(cacheKey);
     ttsCache.set(cacheKey, cached);
     return {
       ok: true,
-      bytes: new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength),
-      mimeType: "audio/mpeg",
+      bytes: new Uint8Array(cached.buf.buffer, cached.buf.byteOffset, cached.buf.byteLength),
+      mimeType: cached.mimeType,
       voice,
       cached: true,
     };
   }
 
-  try {
-    const buf = await synthesizeWithPool(voice, line, prosody);
+  const storeCache = (buf, mimeType) => {
     if (line.length <= 220) {
-      ttsCache.set(cacheKey, buf);
+      ttsCache.set(cacheKey, { buf, mimeType });
       if (ttsCache.size > TTS_CACHE_MAX) {
         const oldest = ttsCache.keys().next().value;
         ttsCache.delete(oldest);
       }
     }
+  };
+
+  // 0. Optional Gemini 3.8 Voice Replication (consenting speaker WAV + consent WAV)
+  if (voice === "gemini-replicated:maomao") {
+    try {
+      const { buf, mimeType } = await synthesizeWithGeminiReplicated("maomao", line, moodKey);
+      storeCache(buf, mimeType);
+      return {
+        ok: true,
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        mimeType,
+        voice,
+      };
+    } catch (err) {
+      console.warn("Gemini Voice Replication unavailable, falling back:", err?.message || err);
+      voice = "gemini-design:maomao";
+    }
+  }
+
+  // 1. Optional Gemini 3.8 Voice Design (original prompt-designed Maomao voice)
+  if (voice === "gemini-design:maomao") {
+    try {
+      const { buf, mimeType } = await synthesizeWithGeminiDesign("maomao", line, moodKey);
+      storeCache(buf, mimeType);
+      return {
+        ok: true,
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        mimeType,
+        voice,
+      };
+    } catch (err) {
+      console.warn("Gemini Voice Design unavailable, falling back:", err?.message || err);
+      voice = "voicevox:maomao";
+    }
+  }
+
+  // 2. Optional local VOICEVOX (cool anime Japanese voice — falls back to Edge TTS if closed)
+  if (voice === "voicevox:maomao") {
+    try {
+      const buf = await synthesizeWithVoicevox(line, moodKey, finalRate, finalPitch);
+      storeCache(buf, "audio/wav");
+      return {
+        ok: true,
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        mimeType: "audio/wav",
+        voice,
+      };
+    } catch (err) {
+      console.warn("VOICEVOX unavailable, falling back to Edge TTS:", err?.message || err);
+      voice = JP_SCRIPT_RE.test(line) ? "ja-JP-NanamiNeural" : "en-US-MichelleNeural";
+    }
+  }
+
+  // 3. Zero-quota instant Edge Neural TTS (tuned dry & lower for Maomao!)
+  const prosody = {};
+  if (finalRate !== 0) prosody.rate = `${finalRate >= 0 ? "+" : ""}${finalRate}%`;
+  if (finalPitch !== 0) prosody.pitch = `${finalPitch >= 0 ? "+" : ""}${finalPitch}Hz`;
+
+  try {
+    const buf = await synthesizeWithPool(voice, line, prosody);
+    storeCache(buf, "audio/mpeg");
     return {
       ok: true,
       bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
