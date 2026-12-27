@@ -112,14 +112,24 @@
               <span>J.A.R.V.I.S. Voice (Default: English)</span>
               <select id="optVoiceJarvis"></select>
             </label>
-            <label class="field">
-              <span>Voice Speed <strong id="valRate">0%</strong></span>
-              <input id="optRate" type="range" min="-30" max="30" step="5" value="0" />
-            </label>
-            <label class="field">
-              <span>Voice Pitch <strong id="valPitch">0Hz</strong></span>
-              <input id="optPitch" type="range" min="-20" max="20" step="2" value="0" />
-            </label>
+            <div class="voice-tune-card">
+              <div class="voice-tune-head">
+                <div class="voice-tune-tabs" id="voiceTuneTabs" role="tablist" aria-label="Voice tuning target">
+                  <button type="button" class="tune-tab active" data-persona="frieren">Frieren</button>
+                  <button type="button" class="tune-tab" data-persona="maomao">Maomao</button>
+                  <button type="button" class="tune-tab" data-persona="jarvis">J.A.R.V.I.S.</button>
+                </div>
+                <button type="button" class="tune-reset" id="btnResetVoiceTune" title="Reset speed & pitch to 0">Reset</button>
+              </div>
+              <label class="field">
+                <span><em id="tunePersonaLabel">Frieren</em> Voice Speed <strong id="valRate">0%</strong></span>
+                <input id="optRate" type="range" min="-30" max="30" step="1" value="0" />
+              </label>
+              <label class="field">
+                <span><em id="tunePersonaLabelPitch">Frieren</em> Voice Pitch <strong id="valPitch">0Hz</strong></span>
+                <input id="optPitch" type="range" min="-20" max="20" step="1" value="0" />
+              </label>
+            </div>
             <label class="switch-row">
               <span>Launch on Windows Startup</span>
               <input id="optAutoStart" type="checkbox" />

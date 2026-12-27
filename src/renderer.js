@@ -42,6 +42,10 @@ const optRate = document.getElementById("optRate");
 const valRate = document.getElementById("valRate");
 const optPitch = document.getElementById("optPitch");
 const valPitch = document.getElementById("valPitch");
+const voiceTuneTabs = document.getElementById("voiceTuneTabs");
+const tunePersonaLabel = document.getElementById("tunePersonaLabel");
+const tunePersonaLabelPitch = document.getElementById("tunePersonaLabelPitch");
+const btnResetVoiceTune = document.getElementById("btnResetVoiceTune");
 const optAutoStart = document.getElementById("optAutoStart");
 const optFocusAuto = document.getElementById("optFocusAuto");
 const optGhost = document.getElementById("optGhost");
@@ -2445,11 +2449,22 @@ function clearCurrentModel() {
   jarvisCore = null;
 }
 
+const PERSONA_DISPLAY_NAMES = { frieren: "Frieren", maomao: "Maomao", jarvis: "J.A.R.V.I.S." };
+let selectedTunePersona = "frieren";
+let cachedVoiceSettings = {
+  frieren: { rate: 0, pitch: 0 },
+  maomao: { rate: 0, pitch: 0 },
+  jarvis: { rate: 0, pitch: 0 },
+};
+
 function applyPersonaTheme(persona) {
   activePersona =
     persona === "jarvis" ? "jarvis" : persona === "maomao" ? "maomao" : "frieren";
   appEl.classList.toggle("theme-jarvis", activePersona === "jarvis");
   appEl.classList.toggle("theme-maomao", activePersona === "maomao");
+  if (typeof renderVoiceTuneSliders === "function") {
+    renderVoiceTuneSliders(activePersona);
+  }
   companionTitle.textContent =
     activePersona === "jarvis" ? "J.A.R.V.I.S." : activePersona === "maomao" ? "Maomao" : "Frieren";
   chatInput.placeholder =
@@ -5797,14 +5812,45 @@ setInterval(async () => {
 }, 30000);
 
 // --- Material 3 Glass Drawer (Settings, Memory/To-Dos, Profile, History) ---
+function renderVoiceTuneSliders(who = selectedTunePersona) {
+  selectedTunePersona = ["frieren", "maomao", "jarvis"].includes(who) ? who : "frieren";
+  const cur = cachedVoiceSettings[selectedTunePersona] || { rate: 0, pitch: 0 };
+  const rate = Number.isFinite(Number(cur.rate)) ? Math.round(Number(cur.rate)) : 0;
+  const pitch = Number.isFinite(Number(cur.pitch)) ? Math.round(Number(cur.pitch)) : 0;
+  const label = PERSONA_DISPLAY_NAMES[selectedTunePersona] || "Frieren";
+  if (tunePersonaLabel) tunePersonaLabel.textContent = label;
+  if (tunePersonaLabelPitch) tunePersonaLabelPitch.textContent = label;
+  if (optRate) optRate.value = String(rate);
+  if (valRate) valRate.textContent = `${rate >= 0 ? "+" : ""}${rate}%`;
+  if (optPitch) optPitch.value = String(pitch);
+  if (valPitch) valPitch.textContent = `${pitch >= 0 ? "+" : ""}${pitch}Hz`;
+  if (voiceTuneTabs) {
+    voiceTuneTabs.querySelectorAll(".tune-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.persona === selectedTunePersona);
+    });
+  }
+}
+
 function applySettingsToControls(settings, ghostMode) {
   if (settings) {
-    const rate = Number.isFinite(Number(settings.rate)) ? Number(settings.rate) : 0;
-    const pitch = Number.isFinite(Number(settings.pitch)) ? Number(settings.pitch) : 0;
-    if (optRate) optRate.value = String(rate);
-    if (valRate) valRate.textContent = `${rate >= 0 ? "+" : ""}${rate}%`;
-    if (optPitch) optPitch.value = String(pitch);
-    if (valPitch) valPitch.textContent = `${pitch >= 0 ? "+" : ""}${pitch}Hz`;
+    const baseRate = Number.isFinite(Number(settings.rate)) ? Number(settings.rate) : 0;
+    const basePitch = Number.isFinite(Number(settings.pitch)) ? Number(settings.pitch) : 0;
+    const vs = settings.voiceSettings && typeof settings.voiceSettings === "object" ? settings.voiceSettings : {};
+    cachedVoiceSettings = {
+      frieren: {
+        rate: Number.isFinite(Number(vs.frieren?.rate)) ? Number(vs.frieren.rate) : baseRate,
+        pitch: Number.isFinite(Number(vs.frieren?.pitch)) ? Number(vs.frieren.pitch) : basePitch,
+      },
+      maomao: {
+        rate: Number.isFinite(Number(vs.maomao?.rate)) ? Number(vs.maomao.rate) : 0,
+        pitch: Number.isFinite(Number(vs.maomao?.pitch)) ? Number(vs.maomao.pitch) : 0,
+      },
+      jarvis: {
+        rate: Number.isFinite(Number(vs.jarvis?.rate)) ? Number(vs.jarvis.rate) : 0,
+        pitch: Number.isFinite(Number(vs.jarvis?.pitch)) ? Number(vs.jarvis.pitch) : 0,
+      },
+    };
+    renderVoiceTuneSliders(selectedTunePersona);
     if (optAutoStart) optAutoStart.checked = Boolean(settings.autoStart);
     autoFocusEnabled = settings.focusModeAuto !== false;
     if (optFocusAuto) optFocusAuto.checked = autoFocusEnabled;
@@ -5956,13 +6002,36 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
   });
 });
 
+if (voiceTuneTabs) {
+  voiceTuneTabs.querySelectorAll(".tune-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      renderVoiceTuneSliders(btn.dataset.persona);
+    });
+  });
+}
+
+if (btnResetVoiceTune) {
+  btnResetVoiceTune.addEventListener("click", async () => {
+    cachedVoiceSettings[selectedTunePersona] = { rate: 0, pitch: 0 };
+    renderVoiceTuneSliders(selectedTunePersona);
+    const saved = await window.frierenAPI.saveSettings({
+      voiceSettings: { [selectedTunePersona]: { rate: 0, pitch: 0 } },
+    });
+    applySettingsToControls(saved);
+  });
+}
+
 if (optRate) {
   optRate.addEventListener("input", () => {
     const v = Number(optRate.value);
     if (valRate) valRate.textContent = `${v >= 0 ? "+" : ""}${v}%`;
   });
   optRate.addEventListener("change", async () => {
-    const saved = await window.frierenAPI.saveSettings({ rate: Number(optRate.value) });
+    const rate = Number(optRate.value);
+    cachedVoiceSettings[selectedTunePersona] = { ...(cachedVoiceSettings[selectedTunePersona] || { pitch: 0 }), rate };
+    const saved = await window.frierenAPI.saveSettings({
+      voiceSettings: { [selectedTunePersona]: { rate } },
+    });
     applySettingsToControls(saved);
   });
 }
@@ -5973,7 +6042,11 @@ if (optPitch) {
     if (valPitch) valPitch.textContent = `${v >= 0 ? "+" : ""}${v}Hz`;
   });
   optPitch.addEventListener("change", async () => {
-    const saved = await window.frierenAPI.saveSettings({ pitch: Number(optPitch.value) });
+    const pitch = Number(optPitch.value);
+    cachedVoiceSettings[selectedTunePersona] = { ...(cachedVoiceSettings[selectedTunePersona] || { rate: 0 }), pitch };
+    const saved = await window.frierenAPI.saveSettings({
+      voiceSettings: { [selectedTunePersona]: { pitch } },
+    });
     applySettingsToControls(saved);
   });
 }
@@ -6026,11 +6099,17 @@ if (btnClearVoice) {
 
 if (btnTestVoice) {
   btnTestVoice.addEventListener("click", () => {
-    const line =
+    const enLine =
       activePersona === "jarvis"
         ? "Voice calibration check, sir. All frequencies nominal."
+        : activePersona === "maomao"
+        ? "Hm. How does my voice sound with these settings?"
         : "Hello Lindo. How does my voice sound with these settings?";
-    speakReply(line);
+    const jpLine =
+      activePersona === "maomao"
+        ? "ふうん、この設定でどうかしら。まあ、悪くはないわ。"
+        : "リンド、この設定で私の声はどう聞こえる？";
+    speakSubtitled(enLine, jpLine, "neutral");
   });
 }
 

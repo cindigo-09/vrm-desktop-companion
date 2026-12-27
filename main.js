@@ -84,13 +84,31 @@ function saveJsonFile(filePath, data) {
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
 }
 
+function clampVoiceRate(v, fallback = 0) {
+  return Number.isFinite(Number(v)) ? Math.max(-30, Math.min(30, Math.round(Number(v)))) : fallback;
+}
+
+function clampVoicePitch(v, fallback = 0) {
+  return Number.isFinite(Number(v)) ? Math.max(-20, Math.min(20, Math.round(Number(v)))) : fallback;
+}
+
 function loadSettings() {
   const s = loadJsonFile(SETTINGS_PATH, {});
   const savedVoices = s.voices && typeof s.voices === "object" ? s.voices : {};
   const savedDesigned = s.designedVoices && typeof s.designedVoices === "object" ? s.designedVoices : {};
+  const baseRate = clampVoiceRate(s.rate, 0);
+  const basePitch = clampVoicePitch(s.pitch, 0);
+  const savedVS = s.voiceSettings && typeof s.voiceSettings === "object" ? s.voiceSettings : {};
+  const pickVS = (key, defRate, defPitch) => {
+    const entry = savedVS[key] && typeof savedVS[key] === "object" ? savedVS[key] : {};
+    return {
+      rate: clampVoiceRate(entry.rate, defRate),
+      pitch: clampVoicePitch(entry.pitch, defPitch),
+    };
+  };
   return {
-    rate: Number.isFinite(s.rate) ? Math.max(-30, Math.min(30, s.rate)) : 0,
-    pitch: Number.isFinite(s.pitch) ? Math.max(-20, Math.min(20, s.pitch)) : 0,
+    rate: baseRate,
+    pitch: basePitch,
     autoStart: Boolean(s.autoStart),
     focusModeAuto: s.focusModeAuto !== false,
     speakerLock: s.speakerLock !== false,
@@ -98,6 +116,11 @@ function loadSettings() {
       frieren: typeof savedVoices.frieren === "string" ? savedVoices.frieren : "",
       maomao: typeof savedVoices.maomao === "string" ? savedVoices.maomao : "",
       jarvis: typeof savedVoices.jarvis === "string" ? savedVoices.jarvis : "",
+    },
+    voiceSettings: {
+      frieren: pickVS("frieren", baseRate, basePitch),
+      maomao: pickVS("maomao", 0, 0),
+      jarvis: pickVS("jarvis", 0, 0),
     },
     designedVoices: { ...savedDesigned },
   };
@@ -1119,10 +1142,26 @@ ipcMain.handle("todo:delete", (event, id) => {
 ipcMain.handle("settings:save", (event, patch) => {
   if (!isTrustedSender(event) || !patch || typeof patch !== "object") return appSettings;
   if (patch.rate != null && Number.isFinite(Number(patch.rate))) {
-    appSettings.rate = Math.max(-30, Math.min(30, Math.round(Number(patch.rate))));
+    appSettings.rate = clampVoiceRate(patch.rate, appSettings.rate);
   }
   if (patch.pitch != null && Number.isFinite(Number(patch.pitch))) {
-    appSettings.pitch = Math.max(-20, Math.min(20, Math.round(Number(patch.pitch))));
+    appSettings.pitch = clampVoicePitch(patch.pitch, appSettings.pitch);
+  }
+  if (patch.voiceSettings && typeof patch.voiceSettings === "object") {
+    appSettings.voiceSettings = appSettings.voiceSettings || {
+      frieren: { rate: appSettings.rate, pitch: appSettings.pitch },
+      maomao: { rate: 0, pitch: 0 },
+      jarvis: { rate: 0, pitch: 0 },
+    };
+    for (const who of ["frieren", "maomao", "jarvis"]) {
+      const p = patch.voiceSettings[who];
+      if (!p || typeof p !== "object") continue;
+      const cur = appSettings.voiceSettings[who] || { rate: 0, pitch: 0 };
+      appSettings.voiceSettings[who] = {
+        rate: p.rate != null && Number.isFinite(Number(p.rate)) ? clampVoiceRate(p.rate, cur.rate) : cur.rate,
+        pitch: p.pitch != null && Number.isFinite(Number(p.pitch)) ? clampVoicePitch(p.pitch, cur.pitch) : cur.pitch,
+      };
+    }
   }
   if (typeof patch.focusModeAuto === "boolean") {
     appSettings.focusModeAuto = patch.focusModeAuto;
@@ -1746,12 +1785,15 @@ ipcMain.handle("voice:speak", async (event, text, langHint, moodHint) => {
     : isJpVoice
     ? (PERSONA_VOICE_TUNING[activePersona] || { rate: 0, pitch: 0 })
     : (PERSONA_EN_VOICE_TUNING[activePersona] || { rate: 0, pitch: 0 });
+  const personaVS = appSettings.voiceSettings?.[activePersona] || { rate: appSettings.rate, pitch: appSettings.pitch };
+  const userRate = clampVoiceRate(personaVS.rate, appSettings.rate);
+  const userPitch = clampVoicePitch(personaVS.pitch, appSettings.pitch);
   const finalRate = preset?.pace === 0
     ? 0
-    : Math.max(-35, Math.min(35, appSettings.rate + mDelta.rate + pTune.rate));
+    : Math.max(-35, Math.min(35, userRate + mDelta.rate + pTune.rate));
   const finalPitch = flatExpressivity
     ? 0
-    : Math.max(-25, Math.min(25, appSettings.pitch + mDelta.pitch + pTune.pitch));
+    : Math.max(-25, Math.min(25, userPitch + mDelta.pitch + pTune.pitch));
 
   const cacheKey = `${voice}|${moodKey}|${finalRate}|${finalPitch}|${line}`;
   const cached = ttsCache.get(cacheKey);

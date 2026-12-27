@@ -743,6 +743,73 @@ body {
   font-size: 11.5px;
 }
 
+.field em {
+  font-style: normal;
+  font-weight: 600;
+}
+
+.voice-tune-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: rgba(100, 116, 139, 0.08);
+  border: 1px solid rgba(100, 116, 139, 0.18);
+}
+
+.voice-tune-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.voice-tune-tabs {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.tune-tab {
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.tune-tab.active {
+  background: var(--teal);
+  color: #fff;
+  opacity: 1;
+}
+
+#app.theme-jarvis .tune-tab.active {
+  background: #ffae34;
+  color: #10151f;
+}
+
+.tune-reset {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.tune-reset:hover {
+  opacity: 1;
+  text-decoration: underline;
+}
+
 .field input[type="text"],
 .field input[type="number"],
 .field select,
