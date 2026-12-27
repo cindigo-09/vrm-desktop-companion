@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' file: blob: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: file:; media-src 'self' data: blob:; connect-src 'self' file: blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"
+    />
+    <title>Frieren Companion</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "../node_modules/three/build/three.module.js",
+          "three/addons/": "../node_modules/three/examples/jsm/",
+          "@pixiv/three-vrm": "../node_modules/@pixiv/three-vrm/lib/three-vrm.module.js",
+          "@pixiv/three-vrm-animation": "../node_modules/@pixiv/three-vrm-animation/lib/three-vrm-animation.module.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Subtle top drag & quick-action bar -->
+      <header class="topbar" title="Drag to move · Right-click for menu">
+        <div class="brand">
+          <span class="status-dot" id="statusDot"></span>
+          <span class="title" id="companionTitle">Frieren</span>
+          <span class="badge" id="modelBadge">Built-in</span>
+        </div>
+        <div class="window-controls">
+          <button id="btnSwap" class="icon-btn" aria-label="Switch between Frieren and Jarvis" title="Switch Frieren / J.A.R.V.I.S.">
+            ⇄
+          </button>
+          <button id="btnWake" class="icon-btn" aria-label="Toggle hands-free wake word" title='Hands-free wake word ("Hey Jarvis" / "Hey Frieren")'>
+            🎧
+          </button>
+          <button id="btnVoice" class="icon-btn active" aria-label="Toggle voice output" title="Toggle voice output">
+            🔊
+          </button>
+          <button id="btnSettings" class="icon-btn" aria-label="Open settings, memory, and history" title="Settings, Memory & Profile">
+            ⚙
+          </button>
+          <button id="btnLoadModel" class="icon-btn" aria-label="Load 3D avatar model" title="Load .vrm / .glb model">
+            📁
+          </button>
+          <button id="btnPin" class="icon-btn active" aria-label="Toggle always on top" title="Always on top">
+            📌
+          </button>
+          <button id="btnClear" class="icon-btn" aria-label="Clear conversation" title="Clear conversation">
+            ↺
+          </button>
+          <button id="btnClose" class="icon-btn close" aria-label="Hide to system tray" title="Hide to Tray (Quit via right-click)">×</button>
+        </div>
+      </header>
+
+      <!-- Now Playing pill (auto-shows when Spotify is playing) -->
+      <div class="now-playing hidden" id="nowPlaying">
+        <span class="np-icon">♪</span>
+        <span class="np-text" id="nowPlayingText"></span>
+      </div>
+
+      <!-- Floating speech bubble -->
+      <div class="bubble-wrap">
+        <div class="bubble" id="speechBubble">
+          <div class="bubble-meta">
+            <span id="moodTag">neutral</span>
+            <time id="clockTime" class="clock-time" aria-label="Current time"></time>
+          </div>
+          <p id="bubbleText">...Oh, you're awake. Need a quiet spell or just some company?</p>
+        </div>
+      </div>
+
+      <!-- 3D Canvas stage -->
+      <main class="stage" id="stage">
+        <canvas id="scene"></canvas>
+        <div class="drop-overlay" id="dropOverlay">
+          Drop a <strong>.vrm</strong>, <strong>.glb</strong>, <strong>.vrma</strong>, or Mixamo <strong>.fbx</strong> file
+        </div>
+      </main>
+
+      <!-- Live heard-transcript flash -->
+      <div class="transcript-pill hidden" id="transcriptPill"></div>
+
+      <!-- Ghost mode indicator badge -->
+      <div class="ghost-pill hidden" id="ghostPill">Ghost Mode ON · Press Alt+T to interact</div>
+
+      <!-- Material 3 Glass Drawer: Chat History, Memory/To-Dos, Profile, Settings -->
+      <aside class="drawer hidden" id="drawer" aria-label="Companion Settings and Memory">
+        <div class="drawer-head">
+          <div class="drawer-tabs" role="tablist">
+            <button type="button" class="tab-btn active" data-tab="settings">Settings</button>
+            <button type="button" class="tab-btn" data-tab="memory">Memory</button>
+            <button type="button" class="tab-btn" data-tab="profile">Profile</button>
+            <button type="button" class="tab-btn" data-tab="history">History</button>
+          </div>
+          <button type="button" class="icon-btn" id="btnCloseDrawer" aria-label="Close drawer">×</button>
+        </div>
+        <div class="drawer-body">
+          <!-- SETTINGS -->
+          <section class="tab-panel active" data-panel="settings">
+            <label class="field">
+              <span>Frieren Voice</span>
+              <select id="optVoiceFrieren"></select>
+            </label>
+            <label class="field">
+              <span>Maomao Voice</span>
+              <select id="optVoiceMaomao"></select>
+            </label>
+            <label class="field">
+              <span>J.A.R.V.I.S. Voice (Default: English)</span>
+              <select id="optVoiceJarvis"></select>
+            </label>
+            <label class="field">
+              <span>Voice Speed <strong id="valRate">0%</strong></span>
+              <input id="optRate" type="range" min="-30" max="30" step="5" value="0" />
+            </label>
+            <label class="field">
+              <span>Voice Pitch <strong id="valPitch">0Hz</strong></span>
+              <input id="optPitch" type="range" min="-20" max="20" step="2" value="0" />
+            </label>
+            <label class="switch-row">
+              <span>Launch on Windows Startup</span>
+              <input id="optAutoStart" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>Auto Focus Mode (games/OBS)</span>
+              <input id="optFocusAuto" type="checkbox" checked />
+            </label>
+            <label class="switch-row">
+              <span>Click-Through Ghost Mode (Alt+T)</span>
+              <input id="optGhost" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>Only My Voice (Speaker Lock)</span>
+              <input id="optSpeakerLock" type="checkbox" checked />
+            </label>
+            <div class="drawer-actions">
+              <button type="button" class="pill-action" id="btnEnrollVoice">Enroll Voice</button>
+              <button type="button" class="pill-action" id="btnClearVoice">Reset Voice</button>
+            </div>
+            <div class="drawer-actions">
+              <button type="button" class="pill-action" id="btnTestVoice">Test Voice</button>
+              <button type="button" class="pill-action" id="btnHideTray">Hide to Tray</button>
+            </div>
+          </section>
+
+          <!-- MEMORY & TO-DOS -->
+          <section class="tab-panel" data-panel="memory">
+            <h4>Permanent Memories</h4>
+            <div class="inline-add">
+              <input id="memInput" type="text" placeholder="Add a fact to remember..." />
+              <button type="button" class="pill-action" id="btnAddMem">Add</button>
+            </div>
+            <ul class="item-list" id="memList"></ul>
+            <h4>To-Do List</h4>
+            <div class="inline-add">
+              <input id="todoInput" type="text" placeholder="Add a task..." />
+              <button type="button" class="pill-action" id="btnAddTodo">Add</button>
+            </div>
+            <ul class="item-list" id="todoList"></ul>
+          </section>
+
+          <!-- PROFILE -->
+          <section class="tab-panel" data-panel="profile">
+            <label class="field"><span>Full Name</span><input id="profName" type="text" /></label>
+            <label class="field"><span>Nickname</span><input id="profNick" type="text" /></label>
+            <label class="field"><span>Age</span><input id="profAge" type="number" min="1" max="120" /></label>
+            <label class="field"><span>Birthdate (MM/DD/YYYY)</span><input id="profBirth" type="text" /></label>
+            <label class="field"><span>Favorite Artist</span><input id="profArtist" type="text" /></label>
+            <label class="field"><span>Crush</span><input id="profCrush" type="text" /></label>
+            <div class="drawer-actions">
+              <button type="button" class="pill-action primary" id="btnSaveProfile">Save Profile</button>
+            </div>
+          </section>
+
+          <!-- HISTORY -->
+          <section class="tab-panel" data-panel="history">
+            <div class="drawer-actions" style="margin-bottom:6px">
+              <button type="button" class="pill-action" id="btnClearHistory">Clear History</button>
+            </div>
+            <div class="history-list" id="historyList"></div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Slash-command suggestion popup -->
+      <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="Slash commands"></div>
+
+      <!-- Compact chat input bar -->
+      <form class="composer" id="chatForm">
+        <button id="btnSlash" type="button" aria-label="Show slash commands" title="Commands (/kiss, /wink, /dance, /briefing...)">/</button>
+        <input
+          id="chatInput"
+          type="text"
+          autocomplete="off"
+          aria-label="Message companion"
+          placeholder="Ask Frieren or type / ..."
+        />
+        <button id="btnMic" type="button" aria-label="Click to speak" title="Click to talk (auto-sends on pause)">🎙</button>
+        <button id="btnSend" type="submit" aria-label="Send message" title="Send">✦</button>
+      </form>
+    </div>
+
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>

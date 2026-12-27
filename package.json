@@ -1,0 +1,21 @@
+{
+  "name": "frieren-companion",
+  "version": "1.0.0",
+  "description": "Lightweight transparent desktop 3D Frieren companion powered by the Gemini API free tier.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check main.js && node --check preload.js && node --check actions.js && node --check spotify-auth.js && node --check src/frieren-procedural.js && node --check src/jarvis-core.js && node --check src/renderer.js"
+  },
+  "dependencies": {
+    "@google/genai": "^3.8.0",
+    "@pixiv/three-vrm": "^3.4.2",
+    "@pixiv/three-vrm-animation": "^3.7.0",
+    "dotenv": "^16.6.1",
+    "msedge-tts": "^2.1.1",
+    "three": "^0.178.0"
+  },
+  "devDependencies": {
+    "electron": "^37.2.0"
+  }
+}

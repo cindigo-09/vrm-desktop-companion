@@ -1,0 +1,26 @@
+3D Retarget Online - Free CC0 VRMA Motion Pack
+==============================================
+
+License: CC0 1.0 Universal (Public Domain Dedication)
+License URL: https://creativecommons.org/publicdomain/zero/1.0/
+Original Motion Source: Quaternius Universal Animation Library
+Source URL: https://quaternius.com/packs/universalanimationlibrary.html
+VRMA Conversion & Canonical Binding: 3D Retarget Online (https://3dretarget.com/vrma-viewer)
+
+Included VRMA Clips (12):
+- dance.vrma (dance, 1.0s, 30 FPS, loop)
+- idle.vrma (idle, 2.5s, 30 FPS, loop)
+- walk.vrma (locomotion, 1.3s, 30 FPS, loop)
+- crouch-idle.vrma (idle, 2.9s, 30 FPS, loop)
+- idle-talking.vrma (idle, 2.9s, 30 FPS, loop)
+- crouch-forward.vrma (locomotion, 2.0s, 30 FPS, loop)
+- jog.vrma (locomotion, 0.9s, 30 FPS, loop)
+- sprint.vrma (locomotion, 0.7s, 30 FPS, loop)
+- walk-formal.vrma (locomotion, 1.3s, 30 FPS, loop)
+- jump-land.vrma (action, 1.3s, 30 FPS)
+- punch-jab.vrma (action, 0.9s, 30 FPS)
+- roll.vrma (action, 1.5s, 30 FPS)
+
+Notes:
+- These VRMA files store reusable humanoid skeletal motion for VRM 1.0 avatars.
+- CC0 terms apply to these verified sample conversions only, not to arbitrary third-party files.
