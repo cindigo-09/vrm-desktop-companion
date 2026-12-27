@@ -460,12 +460,12 @@ let noiseFloor = 0.008;
 
 const ATTENTIVE_WINDOW_MS = 20000; // Stay attentive for 20s after being addressed, then quietly return to standby
 
-// Matches "Jarvis" / "Hey Jarvis" / "Oy Jarvis" / "... Jarvis?" anywhere in the sentence (EN/TL/CEB)
-const JARVIS_WAKE_RE = /(?:^|[\s,!.?])(?:(?:hey|hi|ok|okay|yo|oy|hoy|uy|kuya|excuse\s+me)[,\s]+)?(?:j\.?\s*a\.?\s*r\.?\s*v\.?\s*i\.?\s*s\.?|jarvis|jarves|jarv)(?:[\s,!.?]|$)/i;
-const FRIEREN_WAKE_RE = /(?:^|[\s,!.?])(?:(?:hey|hi|ok|okay|yo|oy|hoy|uy|ate)[,\s]+)?(?:frieren|freiren|free\s*ren|friren)(?:[\s,!.?]|$)/i;
-const MAOMAO_WAKE_RE = /(?:^|[\s,!.?])(?:(?:hey|hi|ok|okay|yo|oy|hoy|uy|ate)[,\s]+)?(?:maomao|mao\s*mao)(?:[\s,!.?]|$)/i;
+// Strict wake phrases: only respond to "Hey Jarvis", "Hey Frieren", or "Hey Maomao"
+const JARVIS_WAKE_RE = /(?:^|[\s,!.?])hey[,\s]+(?:j\.?\s*a\.?\s*r\.?\s*v\.?\s*i\.?\s*s\.?|jarvis|jarves|jarv)(?:[\s,!.?]|$)/i;
+const FRIEREN_WAKE_RE = /(?:^|[\s,!.?])hey[,\s]+(?:frieren|freiren|free\s*ren|friren)(?:[\s,!.?]|$)/i;
+const MAOMAO_WAKE_RE = /(?:^|[\s,!.?])hey[,\s]+(?:maomao|mao\s*mao)(?:[\s,!.?]|$)/i;
 // Natural exit phrases (English, Tagalog, and Cebuano)
-const END_CHAT_RE = /^\s*(?:goodbye|bye(?:\s+(?:jarvis|frieren))?|stop\s+listening|stand\s*by|go\s+to\s+sleep|that(?:'s|\s+is)\s+all(?:\s+for\s+now)?|never\s*mind|pause\s+listening|shut\s+down\s+mic|thanks(?:\s+(?:jarvis|frieren))?|thank\s+you(?:\s+(?:jarvis|frieren))?|salamat(?:\s+(?:jarvis|frieren))?|daghang\s+salamat|tama\s+na|tulog\s+na|pahuway\s+sa|ayaw\s+na|hunong\s+sa|sige\s+bye|sige\s+na)\s*[.!?]*\s*$/i;
+const END_CHAT_RE = /^\s*(?:goodbye|bye(?:\s+(?:jarvis|frieren|maomao|mao\s*mao))?|stop\s+listening|stand\s*by|go\s+to\s+sleep|that(?:'s|\s+is)\s+all(?:\s+for\s+now)?|never\s*mind|pause\s+listening|shut\s+down\s+mic|thanks(?:\s+(?:jarvis|frieren|maomao|mao\s*mao))?|thank\s+you(?:\s+(?:jarvis|frieren|maomao|mao\s*mao))?|salamat(?:\s+(?:jarvis|frieren|maomao|mao\s*mao))?|daghang\s+salamat|tama\s+na|tulog\s+na|pahuway\s+sa|ayaw\s+na|hunong\s+sa|sige\s+bye|sige\s+na)\s*[.!?]*\s*$/i;
 // Ignore short background filler/noise hallucinations during follow-up window
 const FILLER_RE = /^\s*(?:uh+|um+|hmm+|hm+|ah+|oh+|eh+|mm+|ha+|haha+|heh+|yeah|yep|yup|no|nope|ok|okay|cool|nice|alright|right|shh+|whoa|\.+|[a-z]{1,2})\s*[.!?]*\s*$/i;
 
@@ -630,8 +630,8 @@ function updateMicUI() {
   btnWake.title = wakeEnabled
     ? attentive
       ? 'Attentive — listening for follow-up (returns to standby after 20s)'
-      : 'Standby — only responds when you say "Jarvis" or "Frieren"'
-    : 'Hands-free OFF — click to enable "Jarvis" / "Frieren" wake word';
+      : 'Standby — only responds to "Hey Jarvis", "Hey Frieren", or "Hey Maomao"'
+    : 'Hands-free OFF — click to enable "Hey Jarvis" / "Hey Frieren" / "Hey Maomao"';
 }
 
 function handleMicFrame(ev) {
@@ -1098,7 +1098,7 @@ async function processSpokenAudio(chunks, wasManual) {
       return;
     }
 
-    // Check wake words ("Jarvis", "Hey Jarvis", "... Jarvis?", "Frieren", "Hey Frieren")
+    // Check strict wake phrases ("Hey Jarvis", "Hey Frieren", "Hey Maomao")
     const now = performance.now();
     const wasAttentive = now < followUpUntil;
     const jarvisHit = JARVIS_WAKE_RE.test(transcript);
@@ -1130,6 +1130,7 @@ async function processSpokenAudio(chunks, wasManual) {
       return;
     }
 
+    // Only switch/respond to the designated "Hey <Name>" phrase for each character
     let targetPersona = null;
     let promptText = transcript;
     if (jarvisHit) {
