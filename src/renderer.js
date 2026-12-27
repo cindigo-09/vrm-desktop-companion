@@ -1905,12 +1905,33 @@ function stopVrmaToIdle() {
   }
 }
 
+function stepVrmStable(vrm, dt) {
+  if (!vrm) return;
+  vrm.humanoid?.update();
+  vrm.lookAt?.update(dt);
+  vrm.expressionManager?.update();
+  vrm.nodeConstraintManager?.update();
+  if (vrm.springBoneManager) {
+    // Sub-step Verlet hair/cloth spring physics at <= 1/60s so they stay silky-smooth at 30fps or brief dips
+    const clamped = Math.min(Math.max(dt, 0), 0.05);
+    const steps = Math.max(1, Math.ceil(clamped / (1 / 60)));
+    const subDt = clamped / steps;
+    for (let i = 0; i < steps; i++) {
+      vrm.springBoneManager.update(subDt);
+    }
+  }
+}
+
 function springTo(key, target, dt, stiffness = 95, damping = 14) {
   const s = vrmSprings[key];
-  const stepDt = Math.min(dt, 0.035);
-  const acc = (target - s.v) * stiffness - s.vel * damping;
-  s.vel += acc * stepDt;
-  s.v += s.vel * stepDt;
+  const clamped = Math.min(Math.max(dt, 0), 0.05);
+  const steps = Math.max(1, Math.ceil(clamped / (1 / 60)));
+  const stepDt = clamped / steps;
+  for (let i = 0; i < steps; i++) {
+    const acc = (target - s.v) * stiffness - s.vel * damping;
+    s.vel += acc * stepDt;
+    s.v += s.vel * stepDt;
+  }
   return s.v;
 }
 
@@ -2768,6 +2789,21 @@ async function loadExternalModel(url, displayName) {
           }
         }
       });
+      // Stabilize ultra-floppy VRoid hair/cloth spring joints so they never whip or tremble at idle
+      if (vrm.springBoneManager?.joints) {
+        for (const joint of vrm.springBoneManager.joints) {
+          if (!joint?.settings) continue;
+          if (typeof joint.settings.stiffness === "number" && joint.settings.stiffness < 0.32) {
+            joint.settings.stiffness = 0.32;
+          }
+          if (typeof joint.settings.dragForce === "number" && joint.settings.dragForce < 0.55) {
+            joint.settings.dragForce = 0.55;
+          }
+          if (typeof joint.settings.gravityPower === "number" && joint.settings.gravityPower > 0.35) {
+            joint.settings.gravityPower = 0.35;
+          }
+        }
+      }
       // VRM 0.x is rotated to face +Z; use YXZ order so Y=π never flips into XYZ (±π, 0, ±π)!
       vrm.scene.rotation.order = "YXZ";
       VRMUtils.rotateVRM0(vrm);
@@ -3393,7 +3429,7 @@ function updateVrm(dt, elapsed) {
       if (vrmMixer && vrmaActiveKey === "layingsleep") {
         vrmMixer.update(dt);
       }
-      currentVrm.update(dt);
+      stepVrmStable(currentVrm, dt);
       return;
     }
 
@@ -3504,7 +3540,7 @@ function updateVrm(dt, elapsed) {
       if (usingLayingSleepClip) {
         vrmMixer.update(dt);
       }
-      currentVrm.update(dt);
+      stepVrmStable(currentVrm, dt);
       return;
     }
     if (vrmMixer && vrmaActiveKey === "gettingup" && frierenBedGroup.visible) {
@@ -3734,7 +3770,7 @@ function updateVrm(dt, elapsed) {
     currentVrm.scene.rotation.y = damp(currentVrm.scene.rotation.y, baseRotY, 7.5, dt);
     currentVrm.scene.rotation.z = damp(currentVrm.scene.rotation.z, 0, 7.5, dt);
     resolveSelfCollisions(currentVrm);
-    currentVrm.update(dt);
+    stepVrmStable(currentVrm, dt);
     return;
   }
 
@@ -4366,7 +4402,7 @@ function updateVrm(dt, elapsed) {
   );
   currentVrm.scene.rotation.z = damp(currentVrm.scene.rotation.z, 0, 7.8, dt);
   resolveSelfCollisions(currentVrm);
-  currentVrm.update(dt);
+  stepVrmStable(currentVrm, dt);
 }
 
 // --- Render Loop (30 FPS idle, 60 FPS active for Intel Iris Xe efficiency) ---
@@ -4386,7 +4422,8 @@ function animate(now) {
     actionTimer > 0 ||
     (builtinAvatar && builtinAvatar.isActive()) ||
     (jarvisCore && jarvisCore.isActive());
-  const minInterval = isBusy || jarvisCore ? 1 / 60 : 1 / 30;
+  // Slightly forgiving thresholds so 60Hz VSync frames arriving ~0.2ms early don't skip to 50ms stutter spikes
+  const minInterval = isBusy || jarvisCore ? 0.013 : 0.029;
   if (rawDt < minInterval) return;
 
   const dt = Math.min(rawDt, 0.05);
