@@ -451,8 +451,26 @@ export function createFrierenAvatar() {
     let rightArmZ = 0.26 + Math.sin(elapsed * 1.5) * 0.04;
     let rightArmX = 0;
     let leftArmZ = -0.26 - Math.sin(elapsed * 1.5) * 0.04;
+    let leftArmX = 0;
+    let targetBodyZ = 0;
     let showThumbsUp = false;
     let extraBounce = 0;
+
+    // Gentle conversational gestures while talking (non-exaggerated alternating hands & soft sway)
+    if (talkTimer > 0 && actionTimer <= 0) {
+      const talkBlend = Math.min(1, talkTimer / 0.35);
+      const phrase = Math.sin(elapsed * 1.9);
+      const beat = Math.sin(elapsed * 3.8);
+      const rLift = Math.max(0, phrase);
+      const lLift = Math.max(0, -phrase);
+      rightArmZ += (0.14 * rLift + 0.05 * beat * rLift) * talkBlend;
+      rightArmX -= (0.22 * rLift + 0.06 * Math.abs(beat)) * talkBlend;
+      leftArmZ -= (0.14 * lLift - 0.05 * beat * lLift) * talkBlend;
+      leftArmX -= (0.22 * lLift + 0.06 * Math.abs(beat)) * talkBlend;
+      targetHeadZ += Math.sin(elapsed * 1.35) * 0.045 * talkBlend;
+      head.rotation.x += Math.sin(elapsed * 2.7) * 0.035 * talkBlend;
+      targetBodyZ = Math.sin(elapsed * 1.2) * 0.025 * talkBlend;
+    }
 
     // Action animations
     if (actionTimer > 0) {
@@ -502,6 +520,7 @@ export function createFrierenAvatar() {
     }
 
     body.position.y += extraBounce;
+    body.rotation.z = THREE.MathUtils.lerp(body.rotation.z, targetBodyZ, dt * 4);
     head.rotation.z = THREE.MathUtils.lerp(head.rotation.z, targetHeadZ, dt * 5);
     rightArm.rotation.z = THREE.MathUtils.lerp(rightArm.rotation.z, rightArmZ, dt * 7);
     rightArm.rotation.x = THREE.MathUtils.lerp(rightArm.rotation.x, rightArmX, dt * 7);
@@ -513,6 +532,7 @@ export function createFrierenAvatar() {
       }
     }
     leftArm.rotation.z = THREE.MathUtils.lerp(leftArm.rotation.z, leftArmZ, dt * 7);
+    leftArm.rotation.x = THREE.MathUtils.lerp(leftArm.rotation.x, leftArmX, dt * 7);
 
     // Twin-tail gentle sway
     leftTail.rotation.z = Math.sin(elapsed * 1.6) * 0.04 - head.rotation.z * 0.4;

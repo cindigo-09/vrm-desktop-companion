@@ -42,6 +42,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 4px 8px;
   border-radius: 999px;
   background: rgba(27, 34, 46, 0.55);
@@ -51,6 +52,7 @@ body {
   opacity: 0.72;
   transition: opacity 0.2s ease;
   z-index: 10;
+  overflow: hidden;
 }
 
 #app:hover .topbar,
@@ -62,13 +64,23 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
   font-weight: 600;
   letter-spacing: 0.02em;
+}
+
+.brand .title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-dot {
   width: 7px;
   height: 7px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: #6ee7b7;
   box-shadow: 0 0 8px rgba(110, 231, 183, 0.8);
@@ -100,13 +112,24 @@ body {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
   color: #e6dfd1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 84px;
 }
 
 .window-controls {
   -webkit-app-region: no-drag;
   display: flex;
   align-items: center;
-  gap: 2px;
+  flex-shrink: 0;
+  gap: 1px;
+}
+
+@media (max-width: 420px) {
+  .brand .badge {
+    display: none;
+  }
 }
 
 .icon-btn {
@@ -143,6 +166,12 @@ body {
 @keyframes livePulse {
   0%, 100% { filter: drop-shadow(0 0 2px rgba(74, 222, 128, 0.45)); }
   50% { filter: drop-shadow(0 0 7px rgba(74, 222, 128, 0.95)); }
+}
+
+.icon-btn.close {
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.9;
 }
 
 .icon-btn.close:hover {
@@ -655,9 +684,9 @@ body {
 }
 
 .icon-btn {
-  width: 28px;
-  height: 26px;
-  border-radius: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   transition: background 0.16s var(--md-sys-motion-spring), transform 0.14s var(--md-sys-motion-spring), opacity 0.16s ease;
 }
 

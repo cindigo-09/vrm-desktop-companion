@@ -805,8 +805,7 @@ async function switchPersonaLive(targetPersona) {
   updateVoiceButton(info?.voiceEnabled ?? true);
   frierenBedGroup.visible = false;
   restoreDefaultLighting();
-  isWakingUp = false;
-  isStretchingByBed = false;
+  resetWakeCameraAndState();
   avatarRoot.rotation.set(0, 0, 0);
   avatarRoot.position.set(0, 0, 0);
   if (targetPersona === "jarvis") {
@@ -1379,7 +1378,8 @@ renderer.toneMappingExposure = 0.86;
 renderer.setClearColor(0x000000, 0);
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 40);
+const BASE_CAMERA_FOV = 34;
+const camera = new THREE.PerspectiveCamera(BASE_CAMERA_FOV, 1, 0.1, 40);
 camera.position.set(0, 1.18, 3.15);
 camera.lookAt(0, 0.98, 0);
 
@@ -1404,12 +1404,200 @@ let cachedAutoModel = null;
 let cachedMaomaoModel = null;
 let isWakingUp = false;
 let wakeUpElapsed = 0;
-const WAKE_UP_DURATION = 5.4;
+const WAKE_UP_DURATION = 8.4;
 let wakeUpGreeted = false;
+let wakeUpDizzyShown = false;
+let isDizzyWake = false;
+let dizzyWakeElapsed = 0;
+const DIZZY_WAKE_DURATION = 6.2;
+let dizzyWakeGreeted = false;
+let dizzyWakeIconShown = false;
 let isStretchingByBed = false;
 const BED_SIDE_X = 1.12; // Right side of bed (bed rail ends at +0.75; nightstand occupies -1.08)
 const BED_SIDE_Z = 0.05;
 let drowsyAfterWakeTimer = 0;
+
+function resetWakeCameraAndState() {
+  isWakingUp = false;
+  isDizzyWake = false;
+  isStretchingByBed = false;
+  wakeUpElapsed = 0;
+  dizzyWakeElapsed = 0;
+  wakeUpGreeted = false;
+  wakeUpDizzyShown = false;
+  dizzyWakeGreeted = false;
+  dizzyWakeIconShown = false;
+  if (Math.abs(camera.fov - BASE_CAMERA_FOV) > 0.01) {
+    camera.fov = BASE_CAMERA_FOV;
+    camera.updateProjectionMatrix();
+  }
+  camera.rotation.z = 0;
+  if (sleepBlanketMesh) {
+    sleepBlanketMesh.position.z = -0.04;
+    sleepBlanketMesh.scale.y = 1.0;
+  }
+  if (sleepCuffMesh) {
+    sleepCuffMesh.position.z = -0.14;
+    sleepCuffMesh.scale.y = 1.035;
+  }
+}
+
+function startDizzyWakeBesideBed() {
+  isWakingUp = false;
+  isStretchingByBed = false;
+  isDizzyWake = true;
+  dizzyWakeElapsed = 0;
+  dizzyWakeGreeted = false;
+  dizzyWakeIconShown = false;
+  drowsyAfterWakeTimer = 7.5;
+  frierenBedGroup.visible = true;
+  avatarRoot.rotation.set(0, 0, 0);
+  avatarRoot.position.set(BED_SIDE_X, 0, BED_SIDE_Z);
+  if (currentVrm) {
+    currentVrm.scene.position.set(0, 0, 0);
+    currentVrm.scene.rotation.set(0, currentVrm.meta?.metaVersion === "0" ? Math.PI : 0, 0);
+  }
+  setBubble("Whoa...", "sleepy", false);
+}
+
+// Reusable dizzy stand-wobble -> brace -> recover pose (shared by Mixamo handoff & procedural wake-up)
+function applyDizzyStandPose({ em, hum, dt, u, swayEnv, braceEnv, dipEnv, sgn, camRollEnv }) {
+  // Slow uneven figure-eight / pendulum micro-sway in spine + head/neck lagging behind chest
+  const swayA = Math.sin(u * 2.1) * 0.068 * swayEnv;
+  const swayB = Math.sin(u * 4.2 + 0.6) * 0.03 * swayEnv;
+  const lagA = Math.sin((u - 0.34) * 2.1) * 0.088 * swayEnv;
+  const lagB = Math.cos((u - 0.28) * 1.95) * 0.048 * swayEnv;
+  const leanToBed = -0.065 * braceEnv; // Right side (-X) is closer to the bed rail at x=+0.75
+
+  // Half-closed squinting dizzy eyes (pause normal blinking) + slight grimace
+  const squint = Math.max(0.5 * swayEnv, 0.62 * braceEnv) + Math.sin(u * 5.0) * 0.06 * braceEnv;
+  const blinkVal = THREE.MathUtils.clamp(squint, 0, 0.88);
+  if (em) {
+    for (const key of ["happy", "angry", "surprised"]) {
+      em.setValue(key, damp(em.getValue(key) || 0, 0, 6, dt));
+    }
+    em.setValue("sad", damp(em.getValue("sad") || 0, 0.26 * braceEnv, 6, dt));
+    em.setValue("relaxed", damp(em.getValue("relaxed") || 0, 0.56 * swayEnv, 6, dt));
+    if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
+      em.setValue("blink", 0);
+      em.setValue("blinkLeft", blinkVal);
+      em.setValue("blinkRight", blinkVal);
+    } else {
+      em.setValue("blink", blinkVal);
+      em.setValue("blinkLeft", blinkVal);
+      em.setValue("blinkRight", blinkVal);
+    }
+    em.setValue("oh", 0.16 * braceEnv);
+    em.setValue("ou", 0.14 * braceEnv);
+    em.setValue("aa", 0.04 * braceEnv);
+    applyExtraMorphs({ Fcl_BRW_Sorrow: 0.62 * braceEnv + 0.25 * swayEnv, Fcl_MTH_Up: 0 }, dt);
+  }
+
+  // Subtle camera Dutch tilt + gentle FOV ease (applied after lookAt so roll sticks)
+  const targetFov = BASE_CAMERA_FOV + 2.2 * camRollEnv;
+  if (Math.abs(camera.fov - targetFov) > 0.01) {
+    camera.fov = damp(camera.fov, targetFov, 5, dt);
+    camera.updateProjectionMatrix();
+  }
+  const camRoll = Math.sin(u * 1.85) * 0.046 * camRollEnv;
+
+  if (hum) {
+    const hips = hum.getNormalizedBoneNode("hips");
+    const spine = hum.getNormalizedBoneNode("spine");
+    const chest = hum.getNormalizedBoneNode("upperChest") || hum.getNormalizedBoneNode("chest");
+    const neck = hum.getNormalizedBoneNode("neck");
+    const headNode = hum.getNormalizedBoneNode("head");
+    const lua = hum.getNormalizedBoneNode("leftUpperArm");
+    const rua = hum.getNormalizedBoneNode("rightUpperArm");
+    const lla = hum.getNormalizedBoneNode("leftLowerArm");
+    const rla = hum.getNormalizedBoneNode("rightLowerArm");
+    const lHand = hum.getNormalizedBoneNode("leftHand");
+    const rHand = hum.getNormalizedBoneNode("rightHand");
+    const lUpperLeg = hum.getNormalizedBoneNode("leftUpperLeg");
+    const rUpperLeg = hum.getNormalizedBoneNode("rightUpperLeg");
+    const lLowerLeg = hum.getNormalizedBoneNode("leftLowerLeg");
+    const rLowerLeg = hum.getNormalizedBoneNode("rightLowerLeg");
+    const lFoot = hum.getNormalizedBoneNode("leftFoot");
+    const rFoot = hum.getNormalizedBoneNode("rightFoot");
+
+    const kneeBend = 0.06 * swayEnv + 0.24 * dipEnv + 0.1 * braceEnv;
+    if (lUpperLeg) lUpperLeg.rotation.x = damp(lUpperLeg.rotation.x, sgn * (-kneeBend * 0.56), 6.5, dt);
+    if (rUpperLeg) rUpperLeg.rotation.x = damp(rUpperLeg.rotation.x, sgn * (-kneeBend * 0.56), 6.5, dt);
+    if (lLowerLeg) lLowerLeg.rotation.x = damp(lLowerLeg.rotation.x, sgn * kneeBend, 6.5, dt);
+    if (rLowerLeg) rLowerLeg.rotation.x = damp(rLowerLeg.rotation.x, sgn * kneeBend, 6.5, dt);
+    if (lFoot) lFoot.rotation.x = damp(lFoot.rotation.x, sgn * (-kneeBend * 0.44), 6.5, dt);
+    if (rFoot) rFoot.rotation.x = damp(rFoot.rotation.x, sgn * (-kneeBend * 0.44), 6.5, dt);
+
+    if (hips) {
+      hips.position.x = damp(hips.position.x, swayA * 0.28 + leanToBed * 0.35, 6, dt);
+      if (vrmRestHipsY !== null) {
+        const legDrop = 0.44 * (1 - Math.cos(kneeBend));
+        hips.position.y = damp(hips.position.y, vrmRestHipsY - legDrop, 8, dt);
+      }
+      hips.rotation.z = damp(hips.rotation.z, sgn * (leanToBed * 0.65 + swayA * 0.42), 5.5, dt);
+      hips.rotation.y = damp(hips.rotation.y, swayB * 0.8, 5, dt);
+    }
+    if (spine) {
+      spine.rotation.x = damp(spine.rotation.x, sgn * (0.09 * dipEnv + 0.08 * braceEnv + swayB * 0.55), 5.5, dt);
+      spine.rotation.z = damp(spine.rotation.z, sgn * (swayA * 0.85 + leanToBed * 0.45), 5.5, dt);
+      spine.rotation.y = damp(spine.rotation.y, -swayB * 0.65, 5, dt);
+    }
+    if (chest) {
+      chest.rotation.x = damp(chest.rotation.x, sgn * (0.06 * dipEnv + 0.07 * braceEnv + swayB * 0.4), 5.5, dt);
+      chest.rotation.z = damp(chest.rotation.z, sgn * (swayA * 0.55), 5.5, dt);
+      chest.rotation.y = damp(chest.rotation.y, swayA * 0.5, 5, dt);
+    }
+    // Neck & head trail smoothly behind the chest to sell dizziness
+    if (neck) {
+      neck.rotation.x = damp(neck.rotation.x, sgn * (0.05 * braceEnv + lagB * 0.45), 4.2, dt);
+      neck.rotation.z = damp(neck.rotation.z, sgn * (lagA * 0.55), 4.2, dt);
+      neck.rotation.y = damp(neck.rotation.y, -lagA * 0.35, 4.2, dt);
+    }
+    if (headNode) {
+      headNode.rotation.x = damp(headNode.rotation.x, sgn * (0.11 * braceEnv + lagB * 0.65), 3.8, dt);
+      headNode.rotation.z = damp(headNode.rotation.z, sgn * (lagA * 0.85 + 0.09 * braceEnv), 3.8, dt);
+      headNode.rotation.y = damp(headNode.rotation.y, -lagA * 0.45 + Math.sin(u * 1.45) * 0.08 * swayEnv, 3.8, dt);
+    }
+
+    // Free LEFT hand gently presses left temple/forehead while RIGHT arm lowers out to brace toward the bed rail
+    if (lua) {
+      lua.rotation.order = "YXZ";
+      lua.rotation.z = damp(lua.rotation.z, sgn * THREE.MathUtils.lerp(-1.14, -0.68, braceEnv), 5.5, dt);
+      lua.rotation.y = damp(lua.rotation.y, THREE.MathUtils.lerp(0.06, -0.58, braceEnv), 5.5, dt);
+      lua.rotation.x = damp(lua.rotation.x, 0, 5.5, dt);
+    }
+    if (lla) {
+      lla.rotation.order = "ZXY";
+      lla.rotation.z = damp(lla.rotation.z, sgn * THREE.MathUtils.lerp(0.06, 1.24, braceEnv), 5.5, dt);
+      lla.rotation.y = damp(lla.rotation.y, THREE.MathUtils.lerp(-0.18, -0.88, braceEnv), 5.5, dt);
+      lla.rotation.x = damp(lla.rotation.x, 0, 5.5, dt);
+    }
+    if (lHand) {
+      lHand.rotation.x = damp(lHand.rotation.x, sgn * (-0.18 * braceEnv), 6, dt);
+      lHand.rotation.z = damp(lHand.rotation.z, sgn * (-0.14 * braceEnv), 6, dt);
+    }
+
+    // RIGHT arm (closer to the bed rail at x=+0.75) reaches subtly outward/down to steady balance
+    if (rua) {
+      rua.rotation.order = "YXZ";
+      rua.rotation.z = damp(rua.rotation.z, sgn * THREE.MathUtils.lerp(1.14, 0.84, Math.max(braceEnv, swayEnv * 0.7)), 5.5, dt);
+      rua.rotation.y = damp(rua.rotation.y, THREE.MathUtils.lerp(-0.06, 0.24, braceEnv), 5.5, dt);
+      rua.rotation.x = damp(rua.rotation.x, 0, 5.5, dt);
+    }
+    if (rla) {
+      rla.rotation.order = "ZXY";
+      rla.rotation.z = damp(rla.rotation.z, sgn * THREE.MathUtils.lerp(-0.06, -0.22, braceEnv), 5.5, dt);
+      rla.rotation.y = damp(rla.rotation.y, THREE.MathUtils.lerp(0.18, 0.34, braceEnv), 5.5, dt);
+      rla.rotation.x = damp(rla.rotation.x, 0, 5.5, dt);
+    }
+    if (rHand) {
+      rHand.rotation.x = damp(rHand.rotation.x, sgn * (-0.1 * braceEnv), 6, dt);
+      rHand.rotation.z = damp(rHand.rotation.z, sgn * (0.08 * braceEnv), 6, dt);
+    }
+  }
+
+  return camRoll;
+}
 let activeMood = "neutral";
 let activeAction = "idle";
 let actionTimer = 0;
@@ -1618,6 +1806,7 @@ function enterSleepMode(announce = true) {
   if (liveModeActive) stopLiveVoiceCall(false);
   // Always go completely silent immediately — never speak or pause music during sleep!
   stopSpeaking();
+  resetWakeCameraAndState();
   actionTimer = 0;
   activeAction = "idle";
   isSleepMode = true;
@@ -1708,14 +1897,11 @@ function exitSleepMode(announce = true) {
       triggerAction("pulse", 1.8);
       if (voiceEnabled) speakReply(line, undefined, "happy");
     }
-  } else if (currentVrm && announce) {
-    // Mixamo get-up-from-bed -> drowsy yawn sequence (falls back to procedural wake-up if clips missing!)
+  if (currentVrm && announce) {
+    // Mixamo get-up-from-bed -> dizzy wobble & brace settle -> drowsy recovery greeting
     if (vrmMixer && vrmaClips.has("gettingup")) {
-      isWakingUp = false;
-      isStretchingByBed = false;
-      wakeUpElapsed = 0;
-      wakeUpGreeted = false;
-      drowsyAfterWakeTimer = 8.0;
+      resetWakeCameraAndState();
+      drowsyAfterWakeTimer = 9.0;
       frierenBedGroup.visible = true;
       avatarRoot.rotation.set(0, 0, 0);
       avatarRoot.position.set(BED_SIDE_X, 0, BED_SIDE_Z);
@@ -1728,19 +1914,15 @@ function exitSleepMode(announce = true) {
       actionTimer = Math.min(8.5, clipDur);
       actionDuration = actionTimer;
     } else {
+      resetWakeCameraAndState();
       isWakingUp = true;
-      isStretchingByBed = false;
-      wakeUpElapsed = 0;
-      wakeUpGreeted = false;
-      drowsyAfterWakeTimer = 6.0;
+      drowsyAfterWakeTimer = 9.0;
       frierenBedGroup.visible = true;
-      showFrierenReaction("zZz", 1.6, "#89add6");
+      showFrierenReaction("zZz", 1.8, "#89add6");
       setBubble("Hold on...", "sleepy", false);
     }
   } else {
-    isWakingUp = false;
-    isStretchingByBed = false;
-    wakeUpElapsed = 0;
+    resetWakeCameraAndState();
     frierenBedGroup.visible = false;
     restoreDefaultLighting();
     avatarRoot.rotation.set(0, 0, 0);
@@ -1787,6 +1969,7 @@ const vrmSprings = {
   wristWave: { v: 0, vel: 0 },
   wristRoll: { v: 0, vel: 0 },
   wristL: { v: 0, vel: 0 },
+  wristRollL: { v: 0, vel: 0 },
 };
 
 // Smooth deterministic 1D value noise (replaces repetitive sine loops!)
@@ -1859,6 +2042,48 @@ let speechBeatPulse = 0;
 let speechBeatSide = 1;
 let speechBeatCooldown = 0;
 let speechPunctMood = "neutral"; // "question" | "exclaim" | "ellipsis" | "neutral"
+// Smooth conversational gesture cycle so characters move naturally while talking (restrained, non-exaggerated)
+const TALK_GESTURES = [
+  // 0: soft open-palm right explain
+  {
+    luaZ: 0.03, luaY: -0.05, llaY: -0.08, llaZ: 0.06, wristL: -0.03, wristRollL: -0.06, fCurlL: 0.28,
+    ruaZ: -0.15, ruaY: 0.16, rlaY: 0.36, rlaZ: -0.22, wristWave: 0.08, wristRoll: -0.20, fCurlR: 0.20,
+    chestTwist: 0.042, hipsTwist: -0.024, swayX: 0.012, hipTilt: -0.018, headZ: 0.032, headX: 0.0,
+    bodyLeanX: 0.018, lsZ: 0.0, rsZ: 0.022, fSpread: 0.24,
+  },
+  // 1: soft open-palm left explain
+  {
+    luaZ: 0.15, luaY: -0.16, llaY: -0.34, llaZ: 0.20, wristL: -0.08, wristRollL: -0.18, fCurlL: 0.22,
+    ruaZ: -0.03, ruaY: 0.05, rlaY: 0.08, rlaZ: -0.06, wristWave: 0.03, wristRoll: -0.06, fCurlR: 0.28,
+    chestTwist: -0.042, hipsTwist: 0.024, swayX: -0.012, hipTilt: 0.018, headZ: -0.032, headX: 0.0,
+    bodyLeanX: 0.018, lsZ: -0.022, rsZ: 0.0, fSpread: 0.24,
+  },
+  // 2: gentle two-hand framing (waist-to-lower-chest height)
+  {
+    luaZ: 0.12, luaY: -0.14, llaY: -0.28, llaZ: 0.14, wristL: -0.06, wristRollL: -0.15, fCurlL: 0.22,
+    ruaZ: -0.12, ruaY: 0.14, rlaY: 0.28, rlaZ: -0.14, wristWave: 0.06, wristRoll: -0.15, fCurlR: 0.22,
+    chestTwist: 0.0, hipsTwist: 0.0, swayX: 0.0, hipTilt: 0.0, headZ: 0.015, headX: -0.018,
+    bodyLeanX: 0.024, lsZ: -0.016, rsZ: 0.016, fSpread: 0.28,
+  },
+  // 3: understated clarifying lift (right hand slightly higher)
+  {
+    luaZ: 0.04, luaY: -0.06, llaY: -0.12, llaZ: 0.08, wristL: -0.04, wristRollL: -0.08, fCurlL: 0.30,
+    ruaZ: -0.22, ruaY: 0.22, rlaY: 0.44, rlaZ: -0.34, wristWave: 0.05, wristRoll: -0.13, fCurlR: 0.26,
+    chestTwist: 0.035, hipsTwist: -0.018, swayX: 0.01, hipTilt: -0.014, headZ: 0.022, headX: 0.024,
+    bodyLeanX: 0.026, lsZ: 0.0, rsZ: 0.028, fSpread: 0.22,
+  },
+  // 4: calm natural pause between phrases (keeps gestures from feeling nonstop/exaggerated)
+  {
+    luaZ: 0.04, luaY: -0.04, llaY: -0.10, llaZ: 0.04, wristL: -0.02, wristRollL: -0.05, fCurlL: 0.26,
+    ruaZ: -0.04, ruaY: 0.04, rlaY: 0.10, rlaZ: -0.04, wristWave: 0.02, wristRoll: -0.05, fCurlR: 0.26,
+    chestTwist: 0.0, hipsTwist: 0.0, swayX: 0.008, hipTilt: 0.012, headZ: -0.015, headX: 0.01,
+    bodyLeanX: 0.012, lsZ: 0.0, rsZ: 0.0, fSpread: 0.18,
+  },
+];
+let talkPresence = 0;
+let talkGestureIdx = 0;
+let talkGestureTimer = 0;
+const curTalkPose = { ...TALK_GESTURES[4] };
 let microBrowTimer = 4.2 + Math.random() * 4.5;
 let microBrowVal = 0;
 let lastPointerX = 0;
@@ -1988,7 +2213,10 @@ function seedSpringsFromCurrentVrm(vrm) {
     vrmSprings.rlaZ = { v: vrmSign * rla.rotation.z, vel: 0 };
     vrmSprings.rlaY = { v: rla.rotation.y, vel: 0 };
   }
-  if (lHand) vrmSprings.wristL = { v: vrmSign * lHand.rotation.z, vel: 0 };
+  if (lHand) {
+    vrmSprings.wristRollL = { v: vrmSign * lHand.rotation.x, vel: 0 };
+    vrmSprings.wristL = { v: vrmSign * lHand.rotation.z, vel: 0 };
+  }
   if (rHand) {
     vrmSprings.wristRoll = { v: vrmSign * rHand.rotation.x, vel: 0 };
     vrmSprings.wristWave = { v: vrmSign * rHand.rotation.z, vel: 0 };
@@ -2095,6 +2323,7 @@ function resetVrmSprings() {
   vrmSprings.wristWave = { v: 0, vel: 0 };
   vrmSprings.wristRoll = { v: 0, vel: 0 };
   vrmSprings.wristL = { v: 0, vel: 0 };
+  vrmSprings.wristRollL = { v: 0, vel: 0 };
 }
 
 function smoothstep01(t) {
@@ -3015,33 +3244,9 @@ async function loadExternalModel(url, displayName) {
           if (vrmaActiveKey === "sitdown" && vrmaClips.has("sittingidle")) {
             playVrmaClip("sittingidle", { loop: true, fade: 0.35 });
           } else if (vrmaActiveKey === "gettingup") {
-            // Finished getting up -> stay standing on the SIDE of the bed and stretch!
-            frierenBedGroup.visible = true;
-            isStretchingByBed = true;
-            restoreDefaultLighting();
-            avatarRoot.rotation.set(0, 0, 0);
-            avatarRoot.position.set(BED_SIDE_X, 0, BED_SIDE_Z);
-            drowsyAfterWakeTimer = 8.0;
-            const greetEn = getTimeOfDayGreeting(activePersona);
-            const greetJp = activePersona === "maomao"
-              ? "まだ眠いわね。リンド、お茶はあるかしら。"
-              : "おはよう、リンド。あと5分だけ寝かせて。";
-            setBubble(greetEn, "sleepy", false);
-            playChime("happy", true);
-            if (voiceEnabled && !focusPaused) speakSubtitled(greetEn, greetJp, "sleepy");
-            queueMorningTodoFollowUp();
-            if (vrmaClips.has("stretch")) {
-              playVrmaClip("stretch", { loop: false, fade: 0.3 });
-            } else if (vrmaClips.has("yawn")) {
-              playVrmaClip("yawn", { loop: false, fade: 0.3 });
-            } else {
-              isStretchingByBed = false;
-              frierenBedGroup.visible = false;
-              avatarRoot.position.set(0, 0, 0);
-              camera.position.set(0, vrmHeight * 0.76, 1.72);
-              camera.lookAt(0, vrmHeight * 0.71, 0);
-              stopVrmaToIdle(0.35);
-            }
+            // Finished getting up -> transition smoothly into dizzy wobble & brace beside the bed!
+            stopVrmaToIdle(0.28);
+            startDizzyWakeBesideBed();
           } else if (isStretchingByBed && (vrmaActiveKey === "stretch" || vrmaActiveKey === "yawn")) {
             isStretchingByBed = false;
             frierenBedGroup.visible = false;
@@ -3270,14 +3475,18 @@ function triggerAction(action, duration = 2.2) {
 function startTalking(text) {
   talkText = String(text || "");
   talkElapsed = 0;
-  speechBeatPulse = 0.55;
+  speechBeatPulse = 0.45;
   speechBeatCooldown = 0.35;
+  // Pick a fresh conversational starting gesture (avoid pause on first beat)
+  const starters = [0, 1, 2, 3].filter((i) => i !== talkGestureIdx);
+  talkGestureIdx = starters[Math.floor(Math.random() * starters.length)] ?? 0;
+  talkGestureTimer = 2.0 + Math.random() * 1.1;
   if (/\?\s*$/.test(talkText)) {
     speechPunctMood = "question";
     microBrowVal = Math.max(microBrowVal, 0.42);
   } else if (/!\s*$/.test(talkText)) {
     speechPunctMood = "exclaim";
-    speechBeatPulse = 0.9;
+    speechBeatPulse = 0.72;
   } else if (/^\.\.\.|\.\.\.\s*$/.test(talkText)) {
     speechPunctMood = "ellipsis";
   } else {
@@ -3480,11 +3689,11 @@ function updateVrm(dt, elapsed) {
   mouthSmooth = damp(mouthSmooth, liveLevel, 20, dt);
 
   // Detect speech energy spikes to trigger natural alternating beat gestures!
-  if (isAudioPlaying && speechBeatCooldown <= 0 && liveLevel - prevAudioLevel > 0.18 && liveLevel > 0.32) {
-    speechBeatPulse = THREE.MathUtils.clamp(0.55 + liveLevel * 0.5, 0.55, 1.0);
+  if (isAudioPlaying && speechBeatCooldown <= 0 && liveLevel - prevAudioLevel > 0.14 && liveLevel > 0.26) {
+    speechBeatPulse = THREE.MathUtils.clamp(0.45 + liveLevel * 0.45, 0.45, 0.92);
     speechBeatSide *= -1;
-    speechBeatCooldown = 0.52 + Math.random() * 0.25;
-    if (Math.random() < 0.55) microBrowVal = Math.max(microBrowVal, 0.26);
+    speechBeatCooldown = 0.56 + Math.random() * 0.28;
+    if (Math.random() < 0.5) microBrowVal = Math.max(microBrowVal, 0.24);
   }
   prevAudioLevel = damp(prevAudioLevel, liveLevel, 10, dt);
 
@@ -3509,156 +3718,283 @@ function updateVrm(dt, elapsed) {
   const extraTargets = {};
 
   if (em) {
-    // Human-like multi-stage wake-up: sit up -> step to SIDE of bed -> stand on floor & stretch -> greeting!
+    // Beat 2-4 after Mixamo `gettingup`: Stand & wobble -> Dizzy brace beside bed -> Steady & recover
+    if (isDizzyWake) {
+      dizzyWakeElapsed += dt;
+      const t = dizzyWakeElapsed;
+      const sgn = currentVrm.meta?.metaVersion === "0" ? -1 : 1;
+
+      const wobbleIn = smoothstep01(t / 0.55);
+      const recoverOut = smoothstep01((t - 4.35) / 1.15);
+      const swayEnv = wobbleIn * (1 - recoverOut);
+      const dipEnv = Math.sin(smoothstep01(t / 1.85) * Math.PI); // Small knee/hip recovery dip
+      const braceIn = smoothstep01((t - 1.15) / 0.85);
+      const braceOut = smoothstep01((t - 4.0) / 0.85);
+      const braceEnv = braceIn * (1 - braceOut);
+      const camBack = smoothstep01((t - 4.55) / 1.65);
+
+      // Stand firmly on floor rug beside bed
+      avatarRoot.rotation.x = damp(avatarRoot.rotation.x, 0, 7, dt);
+      avatarRoot.position.x = THREE.MathUtils.lerp(BED_SIDE_X, 0, camBack);
+      avatarRoot.position.y = 0;
+      avatarRoot.position.z = THREE.MathUtils.lerp(BED_SIDE_Z, 0, camBack);
+      currentVrm.scene.position.set(0, 0, 0);
+      currentVrm.scene.rotation.set(0, sgn < 0 ? Math.PI : 0, 0);
+
+      // Smoothly warm lighting back up
+      hemiLight.intensity = damp(hemiLight.intensity, 0.55, 2.5, dt);
+      keyLight.intensity = damp(keyLight.intensity, 0.72, 2.5, dt);
+
+      const camRoll = applyDizzyStandPose({
+        em,
+        hum,
+        dt,
+        u: t,
+        swayEnv,
+        braceEnv,
+        dipEnv,
+        sgn,
+        camRollEnv: swayEnv,
+      });
+
+      // Soft blink & warm sleepy smile during final recovery beat
+      if (t >= 4.45) {
+        const recP = smoothstep01((t - 4.45) / 1.2);
+        const softBlink = (t > 4.6 && t < 4.82) ? 0.92 : 0.14 * (1 - recP);
+        if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
+          em.setValue("blink", 0);
+          em.setValue("blinkLeft", softBlink);
+          em.setValue("blinkRight", softBlink);
+        } else {
+          em.setValue("blink", softBlink);
+          em.setValue("blinkLeft", softBlink);
+          em.setValue("blinkRight", softBlink);
+        }
+        em.setValue("happy", damp(em.getValue("happy") || 0, 0.34 * recP, 5, dt));
+      }
+
+      if (!dizzyWakeIconShown && t >= 1.1) {
+        dizzyWakeIconShown = true;
+        showFrierenReaction("@_@", 3.0, "#d8a24a");
+        setBubble(
+          activePersona === "maomao"
+            ? "Whoa... stood up too fast."
+            : "Whoa... the room's spinning for a second.",
+          "sleepy",
+          false
+        );
+      }
+
+      if (!dizzyWakeGreeted && t >= 4.65) {
+        dizzyWakeGreeted = true;
+        playChime("happy", true);
+        const greetEn = getTimeOfDayGreeting(activePersona);
+        setBubble(greetEn, "sleepy", false);
+        showFrierenReaction("^_^", 2.4, activePersona === "maomao" ? "#2e6b54" : "#2d7d72");
+        if (voiceEnabled && !focusPaused) speakSubtitled(greetEn, getTimeOfDayGreetingJp(activePersona), "sleepy");
+        queueMorningTodoFollowUp();
+      }
+
+      // Camera frames the bed + dizzy wobble, then eases cleanly back to desktop view
+      camera.position.set(
+        THREE.MathUtils.lerp(0.68, 0, camBack),
+        THREE.MathUtils.lerp(1.08, vrmHeight * 0.76, camBack),
+        THREE.MathUtils.lerp(3.25, 1.72, camBack)
+      );
+      camera.lookAt(
+        THREE.MathUtils.lerp(0.62, 0, camBack),
+        THREE.MathUtils.lerp(0.92, vrmHeight * 0.71, camBack),
+        THREE.MathUtils.lerp(-0.05, 0, camBack)
+      );
+      camera.rotation.z += camRoll;
+
+      if (t >= DIZZY_WAKE_DURATION) {
+        resetWakeCameraAndState();
+        frierenBedGroup.visible = false;
+        restoreDefaultLighting();
+        avatarRoot.rotation.set(0, 0, 0);
+        avatarRoot.position.set(0, 0, 0);
+        camera.position.set(0, vrmHeight * 0.76, 1.72);
+        camera.lookAt(0, vrmHeight * 0.71, 0);
+      }
+      resolveSelfCollisions(currentVrm);
+      stepVrmStable(currentVrm, dt);
+      return;
+    }
+
+    // Human-like 4-beat procedural wake-up (fallback when no Mixamo gettingup clip is loaded):
+    // 1) Lie-to-sit + edge pause -> 2) Stand & wobble (knee dip) -> 3) Dizzy settle & brace -> 4) Steady & recover
     if (isWakingUp) {
       wakeUpElapsed += dt;
       const t = wakeUpElapsed;
-      const p1 = smoothstep01(t / 1.1); // Sit up in bed
-      const pStep = smoothstep01((t - 1.0) / 1.2); // Swing legs & stand cleanly on right SIDE floor of bed
-      const p2 = smoothstep01((t - 2.1) / 0.85); // Yawn & stretch arms overhead beside the bed
-      const p2Release = smoothstep01((t - 3.6) / 0.8); // Relax arms down
-      const yawn = Math.sin(smoothstep01((t - 2.15) / 1.35) * Math.PI); // Smooth bell curve yawn!
-      const p3 = smoothstep01((t - 4.35) / 1.05); // Smoothly return to normal desktop view
+      const sgn = currentVrm.meta?.metaVersion === "0" ? -1 : 1;
 
-      // Rotate avatarRoot upright as she sits up, then step onto the floor (y=0) beside the bed (x=BED_SIDE_X)!
-      avatarRoot.rotation.x = THREE.MathUtils.lerp(-Math.PI * 0.485, 0, p1);
-      const sitY = THREE.MathUtils.lerp(0.56, 0.34, p1);
-      const sitZ = THREE.MathUtils.lerp(0.78, 0.28, p1);
-      avatarRoot.position.x = THREE.MathUtils.lerp(0, BED_SIDE_X, pStep) * (1 - p3);
-      avatarRoot.position.y = THREE.MathUtils.lerp(sitY, 0, pStep);
-      avatarRoot.position.z = THREE.MathUtils.lerp(sitZ, BED_SIDE_Z, pStep) * (1 - p3);
+      const pSit = smoothstep01(t / 1.45); // Push up with right arm & sit up
+      const pSwing = smoothstep01((t - 0.9) / 0.95); // Swing legs toward bed edge & pause briefly
+      const pStand = smoothstep01((t - 2.3) / 1.25); // Shift forward & rise slightly slower onto floor
+      const pRecover = smoothstep01((t - 6.6) / 1.2); // Straighten up & steady
+      const pCamBack = smoothstep01((t - 6.75) / 1.65); // Return smoothly to desktop view
+
+      // Rotate avatarRoot upright while sitting up, pause on edge (1.85–2.3s), then step onto floor (y=0)
+      avatarRoot.rotation.x = THREE.MathUtils.lerp(-Math.PI * 0.485, 0, pSit);
+      const sitY = THREE.MathUtils.lerp(0.56, 0.34, pSit);
+      const sitZ = THREE.MathUtils.lerp(0.78, 0.28, pSit);
+      const edgeX = THREE.MathUtils.lerp(0, 0.48, pSwing);
+      const baseX = THREE.MathUtils.lerp(edgeX, BED_SIDE_X, pStand);
+      avatarRoot.position.x = THREE.MathUtils.lerp(baseX, 0, pCamBack);
+      avatarRoot.position.y = THREE.MathUtils.lerp(sitY, 0, pStand);
+      avatarRoot.position.z = THREE.MathUtils.lerp(sitZ, BED_SIDE_Z, pStand) * (1 - pCamBack);
 
       // Quilt gently slides down as she gets out of bed
       if (sleepBlanketMesh) {
-        sleepBlanketMesh.position.z = THREE.MathUtils.lerp(-0.04, 0.3, p1);
-        sleepBlanketMesh.scale.y = THREE.MathUtils.lerp(1.02, 0.72, pStep);
+        sleepBlanketMesh.position.z = THREE.MathUtils.lerp(-0.04, 0.32, pSit);
+        sleepBlanketMesh.scale.y = THREE.MathUtils.lerp(1.02, 0.72, pSwing);
       }
       if (sleepCuffMesh) {
-        sleepCuffMesh.position.z = THREE.MathUtils.lerp(-0.14, 0.2, p1);
-        sleepCuffMesh.scale.y = THREE.MathUtils.lerp(1.035, 0.72, pStep);
+        sleepCuffMesh.position.z = THREE.MathUtils.lerp(-0.14, 0.22, pSit);
+        sleepCuffMesh.scale.y = THREE.MathUtils.lerp(1.035, 0.72, pSwing);
       }
 
-      // Smoothly frame the bed + companion standing on the right side stretching!
+      // Softly warm bedroom lighting back up as she rises
+      hemiLight.intensity = THREE.MathUtils.lerp(0.56, 0.55, pCamBack);
+      keyLight.intensity = THREE.MathUtils.lerp(0.62, 0.72, pCamBack);
+
       const bc = getBedCameraTransform();
-      const camMix = smoothstep01(t / 2.2);
-      const standMix = p3;
-      const sideCamX = 0.68;
-      const sideCamY = 1.08;
-      const sideCamZ = 3.25;
-      const midX = THREE.MathUtils.lerp(bc.x, sideCamX, camMix);
-      const midY = THREE.MathUtils.lerp(bc.y, sideCamY, camMix);
-      const midZ = THREE.MathUtils.lerp(bc.z, sideCamZ, camMix);
+      const camMix = smoothstep01(t / 2.6);
+      const midX = THREE.MathUtils.lerp(bc.x, 0.68, camMix);
+      const midY = THREE.MathUtils.lerp(bc.y, 1.08, camMix);
+      const midZ = THREE.MathUtils.lerp(bc.z, 3.25, camMix);
       camera.position.set(
-        THREE.MathUtils.lerp(midX, 0, standMix),
-        THREE.MathUtils.lerp(midY, vrmHeight * 0.76, standMix),
-        THREE.MathUtils.lerp(midZ, 1.72, standMix)
+        THREE.MathUtils.lerp(midX, 0, pCamBack),
+        THREE.MathUtils.lerp(midY, vrmHeight * 0.76, pCamBack),
+        THREE.MathUtils.lerp(midZ, 1.72, pCamBack)
       );
       camera.lookAt(
-        THREE.MathUtils.lerp(THREE.MathUtils.lerp(-0.04, 0.62, camMix), 0, standMix),
-        THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.92, camMix), vrmHeight * 0.71, standMix),
-        THREE.MathUtils.lerp(THREE.MathUtils.lerp(-0.44, -0.05, camMix), 0, standMix)
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(-0.04, 0.62, camMix), 0, pCamBack),
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.92, camMix), vrmHeight * 0.71, pCamBack),
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(-0.44, -0.05, camMix), 0, pCamBack)
       );
 
-      // Softly warm bedroom lighting back up to daytime as she wakes!
-      hemiLight.intensity = THREE.MathUtils.lerp(0.56, 0.55, p3);
-      keyLight.intensity = THREE.MathUtils.lerp(0.62, 0.72, p3);
+      if (t < 3.45) {
+        // Beat 1 & early rise: drowsy eyes opening, right arm pushes off bed to sit up
+        const blinkTarget = THREE.MathUtils.clamp(0.9 * (1 - pSit * 0.55) + (t > 1.85 && t < 2.08 ? 0.45 : 0), 0.35, 0.95);
+        if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
+          em.setValue("blink", 0);
+          em.setValue("blinkLeft", blinkTarget);
+          em.setValue("blinkRight", blinkTarget);
+        } else {
+          em.setValue("blink", blinkTarget);
+          em.setValue("blinkLeft", blinkTarget);
+          em.setValue("blinkRight", blinkTarget);
+        }
+        em.setValue("relaxed", damp(em.getValue("relaxed") || 0, 0.78, 6, dt));
+        em.setValue("happy", damp(em.getValue("happy") || 0, 0.05, 5, dt));
+        applyExtraMorphs({ Fcl_BRW_Sorrow: 0.38, Fcl_MTH_Up: 0.08 }, dt);
 
-      // Drowsy eyes fluttering awake -> squint during yawn -> heavy-lidded soft blink
-      let blinkTarget = 0.88 * (1 - p1) + 0.45 * p1 * (1 - p3) + 0.2 * p3;
-      if (yawn > 0.15) blinkTarget = Math.max(blinkTarget, yawn * 0.94);
-      if (t > 3.8 && t < 4.0) blinkTarget = 0.95;
-      if (t > 4.15 && t < 4.32) blinkTarget = 0.9;
-      // Never combine `blink` with `blinkLeft`/`blinkRight` (double-closes eyelids on VRoid models!)
-      if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
-        em.setValue("blink", 0);
-        em.setValue("blinkLeft", blinkTarget);
-        em.setValue("blinkRight", blinkTarget);
+        if (hum && !(vrmMixer && vrmaActiveKey === "layingsleep")) {
+          const headNode = hum.getNormalizedBoneNode("head");
+          const spine = hum.getNormalizedBoneNode("spine");
+          const chest = hum.getNormalizedBoneNode("upperChest") || hum.getNormalizedBoneNode("chest");
+          const lua = hum.getNormalizedBoneNode("leftUpperArm");
+          const rua = hum.getNormalizedBoneNode("rightUpperArm");
+          const lla = hum.getNormalizedBoneNode("leftLowerArm");
+          const rla = hum.getNormalizedBoneNode("rightLowerArm");
+          const lUpperLeg = hum.getNormalizedBoneNode("leftUpperLeg");
+          const rUpperLeg = hum.getNormalizedBoneNode("rightUpperLeg");
+          const lLowerLeg = hum.getNormalizedBoneNode("leftLowerLeg");
+          const rLowerLeg = hum.getNormalizedBoneNode("rightLowerLeg");
+          const sitBend = pSit * (1 - pStand);
+          const pushUp = Math.sin(smoothstep01(t / 1.55) * Math.PI);
+          if (lUpperLeg) lUpperLeg.rotation.x = damp(lUpperLeg.rotation.x, sgn * (-0.16 * (1 - pSit) - 1.12 * sitBend), 6, dt);
+          if (rUpperLeg) rUpperLeg.rotation.x = damp(rUpperLeg.rotation.x, sgn * (-0.1 * (1 - pSit) - 1.12 * sitBend), 6, dt);
+          if (lLowerLeg) lLowerLeg.rotation.x = damp(lLowerLeg.rotation.x, sgn * (0.28 * (1 - pSit) + 1.05 * sitBend), 6, dt);
+          if (rLowerLeg) rLowerLeg.rotation.x = damp(rLowerLeg.rotation.x, sgn * (0.18 * (1 - pSit) + 1.05 * sitBend), 6, dt);
+          // Push up off mattress with right arm while shifting forward to stand
+          if (rua) {
+            rua.rotation.order = "YXZ";
+            rua.rotation.z = damp(rua.rotation.z, sgn * (1.26 - pushUp * 0.28), 6, dt);
+            rua.rotation.y = damp(rua.rotation.y, -0.35 * pushUp + 0.18 * pStand, 6, dt);
+          }
+          if (rla) {
+            rla.rotation.order = "ZXY";
+            rla.rotation.z = damp(rla.rotation.z, sgn * (-0.25 * pushUp), 6, dt);
+            rla.rotation.y = damp(rla.rotation.y, 0.25, 6, dt);
+          }
+          if (lua) {
+            lua.rotation.order = "YXZ";
+            lua.rotation.z = damp(lua.rotation.z, sgn * (-1.18 + pushUp * 0.12), 6, dt);
+          }
+          if (lla) {
+            lla.rotation.order = "ZXY";
+            lla.rotation.y = damp(lla.rotation.y, -0.25, 6, dt);
+          }
+          if (spine) spine.rotation.x = damp(spine.rotation.x, sgn * (0.18 * pStand), 5, dt);
+          if (chest) chest.rotation.x = damp(chest.rotation.x, sgn * (0.08 * pStand - 0.08 * pushUp), 5, dt);
+          if (headNode) {
+            headNode.rotation.x = damp(headNode.rotation.x, sgn * (0.14 * sitBend), 5, dt);
+            headNode.rotation.z = damp(headNode.rotation.z, sgn * (-0.08 * sitBend), 5, dt);
+          }
+        }
       } else {
-        em.setValue("blink", blinkTarget);
-        em.setValue("blinkLeft", blinkTarget);
-        em.setValue("blinkRight", blinkTarget);
-      }
-      em.setValue("relaxed", damp(em.getValue("relaxed") || 0, 0.78, 6, dt));
-      em.setValue("happy", damp(em.getValue("happy") || 0, t > 3.4 ? 0.35 : 0.05, 5, dt));
-      em.setValue("oh", yawn * 0.72);
-      em.setValue("aa", yawn * 0.4);
-      em.setValue("ou", yawn * 0.28);
-      applyExtraMorphs({ Fcl_BRW_Sorrow: 0.45 + yawn * 0.35, Fcl_MTH_Up: t > 3.4 ? 0.38 : 0.1 }, dt);
+        // Beat 2-4: Stand wobble -> Dizzy brace & camera tilt -> Straighten & recover
+        const dtDizzy = t - 3.45;
+        const swayEnv = smoothstep01(dtDizzy / 0.55) * (1 - pRecover);
+        const dipEnv = Math.sin(smoothstep01(dtDizzy / 1.55) * Math.PI);
+        const braceEnv = smoothstep01((dtDizzy - 0.55) / 0.75) * (1 - smoothstep01((t - 6.05) / 0.85));
+        const camRoll = applyDizzyStandPose({
+          em,
+          hum,
+          dt,
+          u: dtDizzy,
+          swayEnv,
+          braceEnv,
+          dipEnv,
+          sgn,
+          camRollEnv: swayEnv,
+        });
+        camera.rotation.z += camRoll;
 
-      if (hum && !(vrmMixer && vrmaActiveKey === "layingsleep")) {
-        const headNode = hum.getNormalizedBoneNode("head");
-        const chest = hum.getNormalizedBoneNode("upperChest") || hum.getNormalizedBoneNode("chest");
-        const lua = hum.getNormalizedBoneNode("leftUpperArm");
-        const rua = hum.getNormalizedBoneNode("rightUpperArm");
-        const lla = hum.getNormalizedBoneNode("leftLowerArm");
-        const rla = hum.getNormalizedBoneNode("rightLowerArm");
-        const lUpperLeg = hum.getNormalizedBoneNode("leftUpperLeg");
-        const rUpperLeg = hum.getNormalizedBoneNode("rightUpperLeg");
-        const lLowerLeg = hum.getNormalizedBoneNode("leftLowerLeg");
-        const rLowerLeg = hum.getNormalizedBoneNode("rightLowerLeg");
-        // Sitting bend while on bed edge -> straight standing legs beside bed!
-        const sgn = currentVrm.meta?.metaVersion === "0" ? -1 : 1;
-        const sitBend = p1 * (1 - pStep);
-        if (lUpperLeg) lUpperLeg.rotation.x = damp(lUpperLeg.rotation.x, sgn * (-0.16 * (1 - p1) - 1.1 * sitBend), 6, dt);
-        if (rUpperLeg) rUpperLeg.rotation.x = damp(rUpperLeg.rotation.x, sgn * (-0.1 * (1 - p1) - 1.1 * sitBend), 6, dt);
-        if (lLowerLeg) lLowerLeg.rotation.x = damp(lLowerLeg.rotation.x, sgn * (0.28 * (1 - p1) + 0.5 * sitBend), 6, dt);
-        if (rLowerLeg) rLowerLeg.rotation.x = damp(rLowerLeg.rotation.x, sgn * (0.18 * (1 - p1) + 0.5 * sitBend), 6, dt);
+        if (t >= 6.65) {
+          const recP = smoothstep01((t - 6.65) / 1.2);
+          const softBlink = (t > 6.8 && t < 7.02) ? 0.92 : 0.14 * (1 - recP);
+          if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
+            em.setValue("blink", 0);
+            em.setValue("blinkLeft", softBlink);
+            em.setValue("blinkRight", softBlink);
+          } else {
+            em.setValue("blink", softBlink);
+            em.setValue("blinkLeft", softBlink);
+            em.setValue("blinkRight", softBlink);
+          }
+          em.setValue("happy", damp(em.getValue("happy") || 0, 0.34 * recP, 5, dt));
+        }
 
-        // Full standing stretch reaching arms HIGH overhead beside the bed!
-        const stretchEnv = p2 * (1 - p2Release);
-        const ruaZTarget = sgn * (1.26 - stretchEnv * 2.18);
-        const luaZTarget = sgn * (-1.26 + stretchEnv * 2.18);
-        const rlaZTarget = sgn * (-0.08 * stretchEnv);
-        const llaZTarget = sgn * (0.08 * stretchEnv);
-        if (lua) {
-          lua.rotation.order = "YXZ";
-          lua.rotation.z = damp(lua.rotation.z, luaZTarget, 6, dt);
-        }
-        if (rua) {
-          rua.rotation.order = "YXZ";
-          rua.rotation.z = damp(rua.rotation.z, ruaZTarget, 6, dt);
-          rua.rotation.y = damp(rua.rotation.y, 0, 6, dt);
-        }
-        if (lla) {
-          lla.rotation.order = "ZXY";
-          lla.rotation.z = damp(lla.rotation.z, llaZTarget, 6, dt);
-          lla.rotation.y = damp(lla.rotation.y, -0.15, 6, dt);
-        }
-        if (rla) {
-          rla.rotation.order = "ZXY";
-          rla.rotation.z = damp(rla.rotation.z, rlaZTarget, 6, dt);
-          rla.rotation.y = damp(rla.rotation.y, 0.15, 6, dt);
-        }
-        if (chest) chest.rotation.x = damp(chest.rotation.x, sgn * (-stretchEnv * 0.2), 5, dt);
-        if (headNode) {
-          headNode.rotation.x = damp(headNode.rotation.x, sgn * (-yawn * 0.18 + Math.sin(t * 2.0) * 0.05), 5, dt);
-          headNode.rotation.y = damp(headNode.rotation.y, Math.sin(t * 1.4) * 0.1, 5, dt);
-          headNode.rotation.z = damp(headNode.rotation.z, sgn * (Math.sin(t * 1.6) * 0.08), 5, dt);
+        if (!wakeUpDizzyShown && t >= 4.0) {
+          wakeUpDizzyShown = true;
+          showFrierenReaction("@_@", 2.8, "#d8a24a");
+          setBubble(
+            activePersona === "maomao"
+              ? "Whoa... stood up too fast."
+              : "Whoa... the room's spinning for a second.",
+            "sleepy",
+            false
+          );
         }
       }
 
-      // Speak time-of-day greeting while stretching beside the bed!
-      if (!wakeUpGreeted && t >= 2.8) {
+      if (!wakeUpGreeted && t >= 6.85) {
         wakeUpGreeted = true;
         playChime("happy", true);
         const line = getTimeOfDayGreeting(activePersona);
         setBubble(line, "sleepy", false);
-        showFrierenReaction("^_^", 2.8, activePersona === "maomao" ? "#2e6b54" : "#2d7d72");
-        if (voiceEnabled) speakSubtitled(line, getTimeOfDayGreetingJp(activePersona), "sleepy");
+        showFrierenReaction("^_^", 2.4, activePersona === "maomao" ? "#2e6b54" : "#2d7d72");
+        if (voiceEnabled && !focusPaused) speakSubtitled(line, getTimeOfDayGreetingJp(activePersona), "sleepy");
         queueMorningTodoFollowUp();
       }
 
       if (t >= WAKE_UP_DURATION) {
-        isWakingUp = false;
+        resetWakeCameraAndState();
         frierenBedGroup.visible = false;
-        if (sleepBlanketMesh) {
-          sleepBlanketMesh.position.z = -0.04;
-          sleepBlanketMesh.scale.y = 1.0;
-        }
-        if (sleepCuffMesh) {
-          sleepCuffMesh.position.z = -0.14;
-          sleepCuffMesh.scale.y = 1.035;
-        }
         restoreDefaultLighting();
         avatarRoot.rotation.set(0, 0, 0);
         avatarRoot.position.set(0, 0, 0);
@@ -3991,7 +4327,7 @@ function updateVrm(dt, elapsed) {
 
   // If a real .vrma mocap clip is playing, drive skeleton via AnimationMixer
   // while keeping our procedural eyes, blinking, lip-sync & micro-expressions on top!
-  if (vrmMixer && activeVrmaAction && !isWakingUp) {
+  if (vrmMixer && activeVrmaAction && !isWakingUp && !isDizzyWake) {
     vrmMixer.update(dt);
     if (hum) {
       const vrmSign = currentVrm.meta?.metaVersion === "0" ? -1 : 1;
@@ -4026,7 +4362,7 @@ function updateVrm(dt, elapsed) {
   }
 
   // Rotate idle resting postures every 18-34s when calm so stance stays dynamic
-  if (actionTimer <= 0 && !isTalking && !isSleepMode && !isWakingUp) {
+  if (actionTimer <= 0 && !isTalking && !isSleepMode && !isWakingUp && !isDizzyWake) {
     idlePostureTimer -= dt;
     if (idlePostureTimer <= 0) {
       const pool = lateNight
@@ -4080,6 +4416,7 @@ function updateVrm(dt, elapsed) {
   let wristWave = 0;
   let wristRoll = 0;
   let wristL = 0;
+  let wristRollL = 0;
   let thumbUpR = false;
   let hipTilt = curPosture.hipTilt + weightShift * 0.034;
   let kneeL = 0.03 + Math.max(0, -hipTilt) * 0.8;
@@ -4088,31 +4425,70 @@ function updateVrm(dt, elapsed) {
   let fingerCurlR = THREE.MathUtils.clamp(curPosture.fCurlR + fingerNoiseR, 0.04, 0.95);
   let fingerSpread = 0.12;
 
-  // Dynamic conversational body language driven by speech prosody beats & punctuation!
+  // Smooth conversational body language: restrained alternating hand gestures, torso turns, weight shift & calm pauses
+  talkPresence = damp(talkPresence, isTalking ? 1 : 0, isTalking ? 4.4 : 2.8, dt);
   if (isTalking) {
-    const talkAmp = isAudioPlaying ? 0.45 + mouthSmooth * 0.95 : 0.65;
-    const beat = speechBeatPulse;
-    const punctTilt = speechPunctMood === "question" ? 0.14 : speechPunctMood === "ellipsis" ? -0.06 : 0;
-    const punctEnergy = speechPunctMood === "exclaim" ? 1.28 : speechPunctMood === "ellipsis" ? 0.65 : 1.0;
-
-    headX += beat * 0.065 * punctEnergy + fbm1D(elapsed * 0.85, 61) * 0.035 * talkAmp;
-    headZ += punctTilt + fbm1D(elapsed * 0.55, 67) * 0.06 * talkAmp;
-    headY += fbm1D(elapsed * 0.45, 71) * 0.05 * talkAmp;
-    chestTwist += beat * 0.045 * speechBeatSide * punctEnergy;
-    if (speechBeatSide >= 0) {
-      ruaZ -= (0.09 * talkAmp + beat * 0.16 * punctEnergy);
-      rlaY += (0.18 * talkAmp + beat * 0.24 * punctEnergy);
-      rlaZ -= beat * 0.22 * punctEnergy;
-      wristWave += beat * 0.14 * punctEnergy;
-      fingerCurlR = Math.min(fingerCurlR, 0.12);
-    } else {
-      luaZ += (0.08 * talkAmp + beat * 0.15 * punctEnergy);
-      llaY -= (0.16 * talkAmp + beat * 0.2 * punctEnergy);
-      llaZ += beat * 0.18 * punctEnergy;
-      wristL -= beat * 0.12 * punctEnergy;
-      fingerCurlL = Math.min(fingerCurlL, 0.14);
+    talkGestureTimer -= dt;
+    if (talkGestureTimer <= 0) {
+      const nextPool = activePersona === "frieren"
+        ? [0, 1, 2, 4, 4] // Frieren stays calmer with extra brief rest pauses
+        : [0, 1, 2, 3, 4];
+      const candidates = nextPool.filter((i) => i !== talkGestureIdx);
+      talkGestureIdx = candidates[Math.floor(Math.random() * candidates.length)] ?? 0;
+      talkGestureTimer = talkGestureIdx === 4
+        ? 1.5 + Math.random() * 1.1
+        : 2.3 + Math.random() * 1.5;
     }
-    fingerSpread = Math.max(fingerSpread, 0.22 + beat * 0.22);
+  }
+  const targetTalkPose = TALK_GESTURES[talkGestureIdx] || TALK_GESTURES[4];
+  const talkLerpRate = activePersona === "frieren" ? 2.6 : 3.4;
+  for (const k of Object.keys(curTalkPose)) {
+    curTalkPose[k] = damp(curTalkPose[k], targetTalkPose[k], talkLerpRate, dt);
+  }
+  if (talkPresence > 0.01) {
+    const personaAmp = activePersona === "frieren" ? 0.78 : activePersona === "maomao" ? 0.92 : 0.86;
+    const actionScale = actionTimer > 0 ? 0.12 : 1.0;
+    const p = talkPresence * personaAmp * actionScale;
+    const talkAmp = isAudioPlaying ? 0.55 + mouthSmooth * 0.55 : 0.72;
+    const beat = speechBeatPulse;
+    const punctTilt = speechPunctMood === "question" ? 0.085 : speechPunctMood === "ellipsis" ? -0.045 : 0;
+    const punctEnergy = speechPunctMood === "exclaim" ? 1.14 : speechPunctMood === "ellipsis" ? 0.62 : 1.0;
+    const microFlow = Math.sin(elapsed * 2.55) * 0.032 * talkAmp;
+    const microFlowAlt = Math.cos(elapsed * 2.1) * 0.026 * talkAmp;
+
+    // Subtle conversational posture, weight shift & head phrasing
+    headX += (curTalkPose.headX + beat * 0.035 * punctEnergy + fbm1D(elapsed * 0.8, 61) * 0.028 * talkAmp) * talkPresence;
+    headZ += (curTalkPose.headZ + punctTilt + fbm1D(elapsed * 0.52, 67) * 0.04 * talkAmp) * talkPresence;
+    headY += (fbm1D(elapsed * 0.42, 71) * 0.045 * talkAmp) * talkPresence;
+    chestTwist += (curTalkPose.chestTwist + beat * 0.024 * speechBeatSide * punctEnergy) * p;
+    hipsTwist += curTalkPose.hipsTwist * p;
+    bodyLeanX += curTalkPose.bodyLeanX * p;
+    swayX += (curTalkPose.swayX + Math.sin(elapsed * 1.15) * 0.008) * p;
+    hipTilt += curTalkPose.hipTilt * p;
+    lsZ += curTalkPose.lsZ * p;
+    rsZ += curTalkPose.rsZ * p;
+
+    // Restrained, fluid hand & forearm gestures with gentle syllable beats layered on top
+    const beatR = speechBeatSide >= 0 ? beat * punctEnergy : 0;
+    const beatL = speechBeatSide < 0 ? beat * punctEnergy : 0;
+    luaZ += (curTalkPose.luaZ + beatL * 0.065) * p;
+    luaY += (curTalkPose.luaY - beatL * 0.05) * p;
+    llaY += (curTalkPose.llaY - beatL * 0.09 - microFlowAlt) * p;
+    llaZ += (curTalkPose.llaZ + beatL * 0.08 + microFlow * 0.7) * p;
+    wristL += (curTalkPose.wristL - beatL * 0.055 - microFlow * 0.8) * p;
+    wristRollL += curTalkPose.wristRollL * p;
+
+    ruaZ += (curTalkPose.ruaZ - beatR * 0.065) * p;
+    ruaY += (curTalkPose.ruaY + beatR * 0.05) * p;
+    rlaY += (curTalkPose.rlaY + beatR * 0.09 + microFlow) * p;
+    rlaZ += (curTalkPose.rlaZ - beatR * 0.08 - microFlowAlt * 0.7) * p;
+    wristWave += (curTalkPose.wristWave + beatR * 0.055 + microFlow * 0.8) * p;
+    wristRoll += curTalkPose.wristRoll * p;
+
+    // Keep fingers naturally relaxed & softly open rather than stiff flat palms
+    fingerCurlL = THREE.MathUtils.lerp(fingerCurlL, curTalkPose.fCurlL, Math.min(1, p));
+    fingerCurlR = THREE.MathUtils.lerp(fingerCurlR, curTalkPose.fCurlR, Math.min(1, p));
+    fingerSpread = THREE.MathUtils.lerp(fingerSpread, curTalkPose.fSpread + beat * 0.08, Math.min(1, p));
   }
 
   if (activeMood === "pout") {
@@ -4465,6 +4841,7 @@ function updateVrm(dt, elapsed) {
   const spWristWave = springTo("wristWave", wristWave, dt, 62 * prof.springMul, 9.8 * prof.dampMul);
   const spWristRoll = springTo("wristRoll", wristRoll, dt, 78 * prof.springMul, 11.5 * prof.dampMul);
   const spWristL = springTo("wristL", wristL, dt, 62 * prof.springMul, 9.8 * prof.dampMul);
+  const spWristRollL = springTo("wristRollL", wristRollL, dt, 78 * prof.springMul, 11.5 * prof.dampMul);
   const spBounceY = springTo("bounceY", bounceY, dt, 155, 16);
   const spSwayX = springTo("swayX", swayX, dt, 68 * prof.springMul, 12);
 
@@ -4580,7 +4957,7 @@ function updateVrm(dt, elapsed) {
       rla.rotation.x = damp(rla.rotation.x, 0, 7, dt);
     }
     if (lHand) {
-      lHand.rotation.x = damp(lHand.rotation.x, 0, 10, dt);
+      lHand.rotation.x = damp(lHand.rotation.x, vrmSign * spWristRollL, 12, dt);
       lHand.rotation.y = damp(lHand.rotation.y, 0, 10, dt);
       lHand.rotation.z = damp(lHand.rotation.z, vrmSign * spWristL, 12, dt);
     }
@@ -4667,6 +5044,7 @@ function animate(now) {
   const isBusy =
     pointerActive ||
     isWakingUp ||
+    isDizzyWake ||
     frierenRxTimer > 0 ||
     isAudioPlaying ||
     talkTimer > 0 ||
@@ -4753,7 +5131,7 @@ btnSwap.addEventListener("click", async () => {
   updateVoiceButton(info?.voiceEnabled ?? true);
   frierenBedGroup.visible = false;
   restoreDefaultLighting();
-  isWakingUp = false;
+  resetWakeCameraAndState();
   avatarRoot.rotation.set(0, 0, 0);
   avatarRoot.position.set(0, 0, 0);
   if (nextPersona === "jarvis") {
@@ -4855,7 +5233,7 @@ window.frierenAPI.onPersonaChange(async (persona, opts) => {
   updateVoiceButton(info?.voiceEnabled ?? true);
   frierenBedGroup.visible = false;
   restoreDefaultLighting();
-  isWakingUp = false;
+  resetWakeCameraAndState();
   avatarRoot.rotation.set(0, 0, 0);
   avatarRoot.position.set(0, 0, 0);
   if (persona === "jarvis") {
@@ -4992,7 +5370,7 @@ stage.addEventListener("pointermove", (e) => {
 
 stage.addEventListener("click", (e) => {
   if (e.target.closest(".slash-menu")) return;
-  if (isWakingUp) return;
+  if (isWakingUp || isDizzyWake) return;
   if (isSleepMode) {
     exitSleepMode(true);
     return;
