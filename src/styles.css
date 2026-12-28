@@ -134,6 +134,17 @@ body {
   opacity: 1;
 }
 
+#btnLive.active {
+  color: #4ade80;
+  opacity: 1;
+  animation: livePulse 1.4s ease-in-out infinite;
+}
+
+@keyframes livePulse {
+  0%, 100% { filter: drop-shadow(0 0 2px rgba(74, 222, 128, 0.45)); }
+  50% { filter: drop-shadow(0 0 7px rgba(74, 222, 128, 0.95)); }
+}
+
 .icon-btn.close:hover {
   background: rgba(239, 68, 68, 0.75);
 }
@@ -449,15 +460,17 @@ body {
 
 /* --- Now Playing Pill --- */
 .now-playing {
+  --np-accent: #6ee7b7;
+  position: relative;
   align-self: center;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   max-width: 92%;
   margin-top: 4px;
-  padding: 2px 10px;
+  padding: 3px 10px 4px;
   border-radius: 999px;
-  background: rgba(25, 36, 48, 0.72);
+  background: rgba(25, 36, 48, 0.74);
   color: #d9f9ef;
   font-size: 10.5px;
   white-space: nowrap;
@@ -465,15 +478,59 @@ body {
   text-overflow: ellipsis;
   backdrop-filter: blur(6px);
   z-index: 9;
+  transition: opacity 0.25s ease;
 }
 
 .now-playing.hidden {
   display: none;
 }
 
+.now-playing.paused {
+  opacity: 0.68;
+}
+
 .np-icon {
-  color: #6ee7b7;
+  color: var(--np-accent);
   font-weight: 700;
+  flex-shrink: 0;
+}
+
+.np-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1.5px;
+  height: 9px;
+  flex-shrink: 0;
+}
+
+.np-eq i {
+  display: block;
+  width: 2px;
+  height: 4px;
+  border-radius: 1px;
+  background: var(--np-accent);
+  animation: npBounce 0.9s ease-in-out infinite;
+}
+
+.np-eq i:nth-child(2) {
+  animation-delay: 0.22s;
+  height: 8px;
+}
+
+.np-eq i:nth-child(3) {
+  animation-delay: 0.44s;
+  height: 5px;
+}
+
+.now-playing.paused .np-eq i {
+  animation: none;
+  height: 2px;
+  opacity: 0.55;
+}
+
+@keyframes npBounce {
+  0%, 100% { transform: scaleY(0.35); opacity: 0.75; }
+  50% { transform: scaleY(1); opacity: 1; }
 }
 
 .np-text {
@@ -481,14 +538,34 @@ body {
   text-overflow: ellipsis;
 }
 
+.np-progress {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.np-progress-fill {
+  display: block;
+  width: 0%;
+  height: 100%;
+  background: var(--np-accent);
+  transition: width 0.9s linear;
+}
+
 #app.theme-jarvis .now-playing {
+  --np-accent: #ffae34;
   background: rgba(12, 18, 28, 0.85);
   border: 1px solid rgba(255, 174, 52, 0.35);
   color: #ffd98a;
 }
 
 #app.theme-jarvis .np-icon {
-  color: #ffae34;
+  color: var(--np-accent);
 }
 
 /* --- Quick Emote Hover Bar --- */

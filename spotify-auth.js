@@ -521,6 +521,8 @@ async function getNowPlaying() {
     tempo: features?.tempo || null,
     energy: features?.energy ?? null,
     valence: features?.valence ?? null,
+    progressMs: Number.isFinite(data.progress_ms) ? Math.max(0, data.progress_ms) : 0,
+    durationMs: Number.isFinite(item.duration_ms) ? Math.max(0, item.duration_ms) : 0,
     isPlaying: Boolean(data.is_playing),
   };
 }

@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js && node --check actions.js && node --check spotify-auth.js && node --check src/frieren-procedural.js && node --check src/jarvis-core.js && node --check src/renderer.js"
+    "check": "node --check main.js && node --check preload.js && node --check actions.js && node --check spotify-auth.js && node --check src/frieren-procedural.js && node --check src/jarvis-core.js && node --check src/pcm-worklet.js && node --check src/renderer.js"
   },
   "dependencies": {
     "@google/genai": "^3.8.0",

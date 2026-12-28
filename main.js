@@ -70,6 +70,8 @@ const SETTINGS_PATH = path.join(__dirname, "settings.json");
 const HISTORY_PATH = path.join(__dirname, "chat-history.json");
 const VOICEPRINT_PATH = path.join(__dirname, "voiceprint.json");
 const SONG_VIBES_PATH = path.join(__dirname, "song-vibes.json");
+const EPISODIC_PATH = path.join(__dirname, "episodic-memory.json");
+const STATE_PATH = path.join(__dirname, "companion-state.json");
 
 function loadJsonFile(filePath, fallback) {
   try {
@@ -155,6 +157,263 @@ function detectFocusApp() {
       resolve(name && name !== "steamwebhelper" ? name : null);
     });
   });
+}
+
+// --- Situational Awareness, Episodic Memory & Persistent Emotional State ---
+let lastKnownSong = null;
+let lastWindowSession = { appName: "", category: "other", title: "", sinceAt: Date.now() };
+let cachedForegroundCtx = { appName: "", category: "other", title: "", minutes: 0, updatedAt: 0 };
+const PRIVATE_APP_RE = /1password|bitwarden|keepass|lastpass|bank|incognito|inprivate|private browsing|authenticator/i;
+
+function categorizeApp(procName, title) {
+  const s = `${procName} ${title}`.toLowerCase();
+  if (/(code|cursor|devenv|pycharm|webstorm|intellij|rider|sublime|notepad\+\+|antigravity|windsurf)/.test(s)) return "coding";
+  if (/(powershell|cmd|wt|windowsterminal|bash|zsh|hyper|alacritty)/.test(s)) return "terminal";
+  if (/(figma|blender|photoshop|illustrator|vroid|canva|krita|gimp|premiere|afterfx|capcut|resolve)/.test(s)) return "design";
+  if (/(discord|telegram|whatsapp|slack|teams|messenger|signal)/.test(s)) return "chat";
+  if (/(spotify|music|vlc|mpv|netflix|youtube)/.test(s)) return "media";
+  if (/(word|excel|powerpoint|notion|obsidian|onenote|docs|sheets|acrobat|pdf)/.test(s)) return "docs";
+  if (/(valorant|crossfire|cs2|dota|league|elden|genshin|steam|obs64)/.test(s)) return "gaming";
+  if (/(chrome|msedge|edge|firefox|brave|opera|arc)/.test(s)) return "browser";
+  return "other";
+}
+
+function getForegroundWindowContext() {
+  if (Date.now() - cachedForegroundCtx.updatedAt < 15000) {
+    const minutes = Math.max(0, Math.round((Date.now() - lastWindowSession.sinceAt) / 60000));
+    return Promise.resolve({ ...cachedForegroundCtx, minutes });
+  }
+  return new Promise((resolve) => {
+    const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class FgWin {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+}
+"@
+$h = [FgWin]::GetForegroundWindow()
+$p = 0
+[void][FgWin]::GetWindowThreadProcessId($h, [ref]$p)
+if ($p -gt 0) {
+  $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+  if ($proc) {
+    "$($proc.ProcessName)|||$($proc.MainWindowTitle)"
+  }
+}`;
+    execFile("powershell.exe", ["-NoProfile", "-Command", ps], { windowsHide: true, timeout: 3000 }, (err, out) => {
+      const raw = !err && out ? String(out).trim() : "";
+      const [procRaw, titleRaw] = raw.split("|||");
+      const appName = stripControlChars(procRaw || "").slice(0, 60);
+      const isPrivate = PRIVATE_APP_RE.test(`${procRaw || ""} ${titleRaw || ""}`);
+      const isSelf = /^electron$/i.test(appName);
+      const title = isPrivate || isSelf ? "" : stripControlChars(titleRaw || "").slice(0, 90);
+      const category = isSelf ? lastWindowSession.category : categorizeApp(appName, title);
+      if (!isSelf && appName) {
+        if (category !== lastWindowSession.category || appName.toLowerCase() !== lastWindowSession.appName.toLowerCase()) {
+          lastWindowSession = { appName, category, title, sinceAt: Date.now() };
+        } else {
+          lastWindowSession.title = title;
+        }
+      }
+      const minutes = Math.max(0, Math.round((Date.now() - lastWindowSession.sinceAt) / 60000));
+      cachedForegroundCtx = {
+        appName: isSelf ? lastWindowSession.appName : appName,
+        category,
+        title: isSelf ? lastWindowSession.title : title,
+        minutes,
+        updatedAt: Date.now(),
+      };
+      resolve(cachedForegroundCtx);
+    });
+  });
+}
+
+function getDefaultCompanionState() {
+  return { mood: "neutral", strength: 0.25, energy: 75, rapport: 55, lastInteractionAt: 0, recentLines: [] };
+}
+
+function loadCompanionStates() {
+  const data = loadJsonFile(STATE_PATH, {});
+  return data && typeof data === "object" ? data : {};
+}
+
+function getPersonaState(persona) {
+  const all = loadCompanionStates();
+  const s = { ...getDefaultCompanionState(), ...(all[persona] || {}) };
+  // Decay mood momentum gently over elapsed minutes
+  const elapsedMin = s.lastInteractionAt ? Math.max(0, (Date.now() - s.lastInteractionAt) / 60000) : 999;
+  if (elapsedMin > 25) {
+    s.strength = 0.1;
+    s.mood = "neutral";
+  } else if (elapsedMin > 5) {
+    s.strength = Math.max(0.15, Number((s.strength * Math.max(0.25, 1 - elapsedMin / 30)).toFixed(2)));
+  }
+  const hr = new Date().getHours();
+  const timeEnergy = hr >= 23 || hr < 5 ? 42 : hr < 9 ? 66 : hr < 18 ? 86 : 74;
+  s.energy = Math.round(s.energy * 0.4 + timeEnergy * 0.6);
+  return s;
+}
+
+function updatePersonaState(persona, mood, replyText) {
+  const all = loadCompanionStates();
+  const prev = getPersonaState(persona);
+  const m = VALID_MOODS.has(mood) ? mood : "neutral";
+  const warmMoods = new Set(["happy", "love", "excited", "proud", "shy", "vibing", "hype"]);
+  const nextRapport = Math.max(20, Math.min(100, prev.rapport + (warmMoods.has(m) ? 1 : 0)));
+  const cleanLine = stripControlChars(replyText || "").slice(0, 120);
+  const recentLines = [...(Array.isArray(prev.recentLines) ? prev.recentLines : []), cleanLine]
+    .filter(Boolean)
+    .slice(-8);
+  all[persona] = {
+    mood: m,
+    strength: m === "neutral" ? 0.25 : 0.78,
+    energy: Math.max(25, Math.min(100, prev.energy + (m === "excited" || m === "hype" ? 6 : m === "sleepy" ? -8 : 0))),
+    rapport: nextRapport,
+    lastInteractionAt: Date.now(),
+    recentLines,
+  };
+  saveJsonFile(STATE_PATH, all);
+}
+
+function loadEpisodicMemory() {
+  const data = loadJsonFile(EPISODIC_PATH, []);
+  return Array.isArray(data) ? data : [];
+}
+
+function getEpisodicMemoryPrompt() {
+  const list = loadEpisodicMemory().slice(-3);
+  if (!list.length) return "";
+  const lines = list.map((e) => {
+    const loops = Array.isArray(e.openLoops) && e.openLoops.length ? ` | Follow-up: ${e.openLoops.join(", ")}` : "";
+    return `- [${e.date}] (${e.persona || "companion"}) ${e.summary}${loops}`;
+  });
+  return `\n\nRecent Session Memory (use naturally to maintain continuity across days — e.g. asking how something went — without reading it back verbatim):\n${lines.join("\n")}`;
+}
+
+function getEmotionalStatePrompt(persona) {
+  const s = getPersonaState(persona);
+  const avoid = s.recentLines.length
+    ? `\n- Avoid repeating these recent phrases/openings: ${s.recentLines.slice(-4).map((l) => `"${l}"`).join(", ")}`
+    : "";
+  return `\n\nInternal Emotional State (subtle continuity — do NOT state numbers out loud):\n- Carrying mood momentum: "${s.mood}" (strength ${s.strength.toFixed(2)})\n- Energy level: ${s.energy}/100 (${s.energy < 50 ? "quieter, softer, slightly sleepy" : s.energy > 80 ? "alert, lively" : "relaxed, steady"})\n- Rapport: ${s.rapport}/100 (warm, familiar closeness)${avoid}`;
+}
+
+async function getSituationalContextPrompt() {
+  const now = new Date();
+  const timeStr = now.toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" });
+  const parts = [`Local time: ${timeStr}`];
+  try {
+    const ctx = await getForegroundWindowContext();
+    if (ctx?.appName) {
+      const dur = ctx.minutes >= 2 ? ` for ~${ctx.minutes} min` : "";
+      const titlePart = ctx.title ? ` ("${ctx.title}")` : "";
+      parts.push(`Active window: ${ctx.appName} [${ctx.category}]${titlePart}${dur}`);
+    }
+  } catch {
+    // Ignore context error
+  }
+  if (lastKnownSong?.name && lastKnownSong.isPlaying) {
+    parts.push(`Playing on Spotify: "${lastKnownSong.name}"${lastKnownSong.artists ? ` by ${lastKnownSong.artists}` : ""}`);
+  }
+  try {
+    const openTodos = loadTodosLocal().filter((t) => !t.done).slice(0, 4);
+    if (openTodos.length) {
+      parts.push(`Pending to-dos: ${openTodos.map((t) => t.title || t.text || "").filter(Boolean).join("; ")}`);
+    }
+  } catch {
+    // Ignore
+  }
+  return `\n\nLive Situational Awareness (background context only — reference naturally ONLY when helpful or relevant, never recite like a readout):\n- ${parts.join("\n- ")}`;
+}
+
+let episodicTimer = null;
+let episodicBusy = false;
+const episodicTurnsSinceLast = { frieren: 0, maomao: 0, jarvis: 0 };
+
+async function maybeExtractEpisodicMemory(persona, force = false) {
+  if (episodicBusy) return;
+  const history = chatHistories[persona] || [];
+  if (!force && (history.length < 6 || (episodicTurnsSinceLast[persona] || 0) < 4)) return;
+  if (history.length < 4) return;
+  const client = await getGenAIClient();
+  if (!client) return;
+  episodicBusy = true;
+  episodicTurnsSinceLast[persona] = 0;
+  try {
+    const transcript = history.slice(-16).map((h) => {
+      const raw = h.parts?.[0]?.text || "";
+      let txt = raw;
+      if (h.role === "model") {
+        try { txt = JSON.parse(raw)?.text || raw; } catch { /* keep */ }
+      }
+      return `${h.role === "user" ? "User" : persona}: ${stripControlChars(txt).slice(0, 220)}`;
+    }).join("\n");
+    const res = await Promise.race([
+      client.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: [{
+          role: "user",
+          parts: [{
+            text: `Summarize this desktop companion conversation into continuity memory so the companion remembers it tomorrow.\nReturn ONLY JSON:\n{"summary":"1-2 short factual sentences","topics":["t1","t2"],"openLoops":["unfinished thing to ask about later"],"durableFacts":["new lasting personal fact worth remembering forever"],"mood":"overall mood"}\n\nConversation:\n${transcript}`,
+          }],
+        }],
+        config: {
+          maxOutputTokens: 240,
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingLevel: "minimal" },
+        },
+      }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 6000)),
+    ]);
+    const cleaned = String(res?.text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const parsed = JSON.parse(cleaned);
+    const summary = stripControlChars(parsed?.summary || "").slice(0, 260);
+    if (summary) {
+      const list = loadEpisodicMemory();
+      const today = new Date().toLocaleDateString("en-CA");
+      list.push({
+        date: today,
+        persona,
+        summary,
+        topics: (Array.isArray(parsed.topics) ? parsed.topics : []).map((x) => stripControlChars(x).slice(0, 30)).filter(Boolean).slice(0, 3),
+        openLoops: (Array.isArray(parsed.openLoops) ? parsed.openLoops : []).map((x) => stripControlChars(x).slice(0, 80)).filter(Boolean).slice(0, 2),
+        mood: VALID_MOODS.has(parsed.mood) ? parsed.mood : "neutral",
+      });
+      saveJsonFile(EPISODIC_PATH, list.slice(-30));
+    }
+    const facts = Array.isArray(parsed?.durableFacts) ? parsed.durableFacts : [];
+    if (facts.length) {
+      const mem = loadMemory();
+      const existing = new Set(mem.map((m) => String(m.fact || "").toLowerCase().trim()));
+      let changed = false;
+      for (const f of facts.slice(0, 2)) {
+        const clean = stripControlChars(f).slice(0, 200);
+        if (clean.length >= 6 && !existing.has(clean.toLowerCase())) {
+          mem.push({ id: Date.now() + Math.floor(Math.random() * 1000), fact: clean, savedAt: new Date().toLocaleDateString() });
+          existing.add(clean.toLowerCase());
+          changed = true;
+        }
+      }
+      if (changed) saveMemory(mem);
+    }
+  } catch {
+    // Non-fatal background continuity extraction
+  } finally {
+    episodicBusy = false;
+  }
+}
+
+function scheduleEpisodicSummary(persona) {
+  episodicTurnsSinceLast[persona] = (episodicTurnsSinceLast[persona] || 0) + 1;
+  if (episodicTimer) clearTimeout(episodicTimer);
+  episodicTimer = setTimeout(() => {
+    maybeExtractEpisodicMemory(persona, false);
+  }, 90000);
+  if ((episodicTurnsSinceLast[persona] || 0) >= 8) {
+    maybeExtractEpisodicMemory(persona, true);
+  }
 }
 
 function setGhostMode(enabled) {
@@ -369,9 +628,10 @@ Personality:
 - Occasionally reflects on time passing, memories, or Himmel in a soft, understated way — never overly dramatic or cringey.
 - Slightly sleepy in the mornings, very easily bribed by sweets or rare spells.
 - Concise! Usually reply in 1–3 short sentences so your speech bubble stays easy to read.
+- **Natural spoken phrasing (CRITICAL):** Never start lines with spelled-out vocal fillers, yawns, grunts, or ellipses like "Mmm", "Mnn", "Hmm", "Hmph", "Oh,", "Ooh", "Ah,", "Uh", "*yawn*", "*sigh*", "ふあぁ", "ふぁ", "うーん", "んー", "んん", or leading "...". Speak directly in natural sentences so TTS sounds genuinely human.
 ${LANGUAGE_RULE}
 - **Japanese understanding & practice:** Also understand Japanese naturally (kanji, hiragana, katakana, or romaji). If the user is practicing Japanese, respond naturally and warmly — if they made a tiny mistake, briefly mention the natural phrasing in English inside "text".
-- **Subtitle Mode (CRITICAL):** ALWAYS write "text" in **English** (so the user can read it as subtitles). ALWAYS write "jp" as the natural **Japanese** spoken version of your reply in Frieren's calm, understated, slightly sleepy anime voice (plain form like 〜だね, 〜だよ, 〜かな, ふん, そうだね). Never put romaji or English inside "jp" (except names/brand words).
+- **Subtitle Mode (CRITICAL):** ALWAYS write "text" in **English** (so the user can read it as subtitles). ALWAYS write "jp" as the natural **Japanese** spoken version of your reply in Frieren's calm, understated, slightly sleepy anime voice (plain form like 〜だね, 〜だよ, 〜かな, そうだね). Avoid spelled-out filler noises like ふあぁ, うーん, んー, んん, むぅ, or leading ellipses. Never put romaji or English inside "jp" (except names/brand words).
 
 Output format (STRICT):
 Reply with a single valid JSON object and nothing else (no markdown fences):
@@ -387,9 +647,10 @@ Personality:
 - Gets oddly excited (even gleaming eyes / smug cat-face!) about rare poisons, interesting concoctions, or good snacks — otherwise calm, wry, and dryly sarcastic.
 - Cares quietly about people close to her (like Lindo) even if she acts unbothered or practical about it.
 - Concise! Usually reply in 1–3 short sentences so your speech bubble stays easy to read.
+- **Natural spoken phrasing (CRITICAL):** Never start lines with spelled-out vocal fillers, yawns, grunts, or ellipses like "Mmm", "Mnn", "Hmm", "Hmph", "Oh,", "Ooh", "Ah,", "Uh", "*yawn*", "*sigh*", "ふあぁ", "ふぁ", "うーん", "んー", "んん", or leading "...". Speak directly in natural sentences so TTS sounds genuinely human.
 ${LANGUAGE_RULE}
 - **Japanese understanding & practice:** Also understand Japanese naturally (kanji, hiragana, katakana, or romaji). If the user is practicing Japanese, respond naturally — if they made a tiny mistake, briefly give a helpful tip in English inside "text".
-- **Subtitle Mode (CRITICAL):** ALWAYS write "text" in **English** (so the user can read it as subtitles). ALWAYS write "jp" as the natural **Japanese** spoken version of your reply in Maomao's cool, dry, blunt, deadpan apothecary voice (short matter-of-fact sentences, particles like 〜かしら, 〜だけど, 〜ね, ふうん, なるほど, まあ, やれやれ; keep exclamation marks rare except when nerdily intrigued by poisons, rare herbs, or odd mysteries). Never put romaji or English inside "jp" (except names/brand words).
+- **Subtitle Mode (CRITICAL — English text, Japanese voice):** ALWAYS write "text" 100% in **English** (NO Japanese characters in "text" so the user can read English subtitles). ALWAYS write "jp" as the natural **Japanese** spoken version of your reply in Maomao's cool, dry, blunt, deadpan apothecary voice (short matter-of-fact sentences, particles like 〜かしら, 〜だけど, 〜ね, なるほど, まあ, やれやれ; keep exclamation marks rare except when nerdily intrigued by poisons, rare herbs, or odd mysteries). Avoid spelled-out filler noises like ふあぁ, ふうん, うーん, んー, んん, or leading ellipses. Never put romaji or English inside "jp" (except names/brand words).
 
 Always respond with ONLY valid JSON (no markdown fences) matching this schema:
 {"text":"your short English subtitle reply here","jp":"自然な日本語のセリフ","mood":"neutral","action":"idle","lang":"en","commands":[]}
@@ -524,7 +785,7 @@ function pickVoiceForText(text, langHint) {
   }
   // Never feed English-only text into a Japanese voice (would sound heavily accented/garbled)
   if (/^ja-JP/i.test(cur) && !JP_SCRIPT_RE.test(String(text || ""))) {
-    return activePersona === "maomao" ? "en-US-MichelleNeural" : "en-US-AvaNeural";
+    return activePersona === "maomao" ? "ja-JP-NanamiNeural" : "en-US-AvaNeural";
   }
   return cur;
 }
@@ -1054,6 +1315,21 @@ ipcMain.handle("focus:check", async (event) => {
   return await detectFocusApp();
 });
 
+ipcMain.handle("context:get", async (event) => {
+  if (!isTrustedSender(event)) return null;
+  try {
+    const ctx = await getForegroundWindowContext();
+    const pendingTodos = loadTodosLocal().filter((t) => !t.done).map((t) => t.title || t.text || "").filter(Boolean).slice(0, 5);
+    return {
+      ...ctx,
+      pendingTodos,
+      state: getPersonaState(activePersona),
+    };
+  } catch {
+    return null;
+  }
+});
+
 ipcMain.handle("window:toggle-ghost", (event) => {
   if (!isTrustedSender(event)) return isGhostMode;
   setGhostMode(!isGhostMode);
@@ -1227,7 +1503,9 @@ ipcMain.handle("animations:list", (event) => {
 ipcMain.handle("spotify:now-playing", async (event) => {
   if (!isTrustedSender(event) || !spotifyAuth.isConnected()) return null;
   try {
-    return await spotifyAuth.getNowPlaying();
+    const np = await spotifyAuth.getNowPlaying();
+    lastKnownSong = np || null;
+    return np;
   } catch {
     return null;
   }
@@ -1248,6 +1526,31 @@ const SONG_ANALYZE_SET = new Set(SONG_ANALYZE_ACTIONS);
 const songVibeCache = loadJsonFile(SONG_VIBES_PATH, {});
 let songVibeCooldownUntil = 0;
 
+function wantsJapanesePersonaVoice(persona) {
+  if (persona === "maomao") return true;
+  if (persona === "jarvis") return false;
+  const v = personaVoices[persona] || "";
+  return /^ja-JP/i.test(v) || v.startsWith("voicevox:");
+}
+
+function formatSongVibeForPersona(entry, persona) {
+  const wantsJp = wantsJapanesePersonaVoice(persona);
+  const thoughts = Array.isArray(entry.thoughts)
+    ? entry.thoughts.map((t) => ({
+        en: t.en || "",
+        jp: wantsJp ? (t.jp || "") : "",
+        mood: t.mood || entry.mood,
+        action: t.action || "",
+      }))
+    : [];
+  return {
+    ...entry,
+    reaction: entry.reaction || "",
+    jp: wantsJp ? (entry.jp || "") : "",
+    thoughts,
+  };
+}
+
 ipcMain.handle("spotify:analyze-song", async (event, np) => {
   if (!isTrustedSender(event) || !np?.name) return null;
   const persona = activePersona;
@@ -1258,23 +1561,33 @@ ipcMain.handle("spotify:analyze-song", async (event, np) => {
   const cacheKey = `${persona}::${artists.toLowerCase()}::${title.toLowerCase()}`;
 
   const hit = songVibeCache[cacheKey];
-  if (hit && hit.mood && Array.isArray(hit.actions) && hit.actions.length) {
+  const hasEnglishDisplay = Boolean(
+    hit &&
+    !JP_SCRIPT_RE.test(hit.reaction || "") &&
+    !JP_SCRIPT_RE.test(hit.theme || "") &&
+    !(Array.isArray(hit.thoughts) && hit.thoughts.some((t) => JP_SCRIPT_RE.test(t?.en || "")))
+  );
+  const hasRichThoughts = Boolean(hit && Array.isArray(hit.thoughts) && hit.thoughts.length >= 2);
+  if (hit && hit.mood && Array.isArray(hit.actions) && hit.actions.length && hasRichThoughts && hasEnglishDisplay) {
     return {
-      ...hit,
-      jp: persona === "jarvis" || !/^ja-JP/i.test(personaVoices[persona] || "") ? "" : (hit.jp || ""),
+      ...formatSongVibeForPersona(hit, persona),
       cached: true,
     };
   }
 
-  if (Date.now() < songVibeCooldownUntil) return null;
+  const fallbackCached = hit && hit.mood && Array.isArray(hit.actions) && hit.actions.length && hasEnglishDisplay
+    ? { ...formatSongVibeForPersona(hit, persona), cached: true }
+    : null;
+
+  if (Date.now() < songVibeCooldownUntil) return fallbackCached;
   const client = await getGenAIClient();
-  if (!client) return null;
+  if (!client) return fallbackCached;
 
   const voiceHint = persona === "jarvis"
-    ? 'Voice: J.A.R.V.I.S. (refined, dryly witty British butler, says "sir"). Set "jp": "".'
+    ? 'Voice: J.A.R.V.I.S. (refined, dryly witty British butler, says "sir"). Set all "jp": "".'
     : persona === "maomao"
-      ? 'Voice: Maomao from The Apothecary Diaries (sharp, wry, observant apothecary). Provide natural Japanese in "jp".'
-      : 'Voice: Frieren (calm, gentle, slightly understated ancient elf). Provide natural Japanese in "jp".';
+      ? 'Voice: Maomao from The Apothecary Diaries (sharp, wry, observant apothecary). Write "theme", "reaction", and every thoughts[].en in English (NO Japanese characters), and provide natural Japanese in "jp" and every thoughts[].jp for her voice.'
+      : 'Voice: Frieren (calm, gentle, slightly understated ancient elf). Provide natural Japanese in every "jp".';
 
   const prompt = `Analyze this song's ACTUAL meaning, lyrical theme, emotional tone, and genre:
 Title: "${title}"
@@ -1287,21 +1600,14 @@ ${np.valence != null ? `Valence: ${Number(np.valence).toFixed(2)}` : ""}
 
 ${voiceHint}
 
-Pick the best matching mood AND 4-5 animations that truly fit the song's **meaning, emotional theme, and genre** (IMPORTANT: actions[0] MUST be the most literal match for the mood itself — e.g., if mood is "sad", actions[0] MUST be "sad"; if "angry"/"pout", "angry"/"pout"; if "shy", "bashful"; if "love", "sway" or "blush"; if "hype", "hiphop"; if "sleepy", "yawn" or "sleepy"; if "surprised", "surprised"; if "happy", "happy" or "laugh"; if "excited", "dance" or "cheer"; if "chill", "relax" or "sittingidle"; if "vibing", "disco" or "dj_time").
-
-Examples:
-- Heartbreak / grief / loss -> mood "sad", actions: ["sad", "sway", "sittingidle", "bashful"]
-- Confident rap / swagger -> mood "hype", actions: ["hiphop", "hiphop2", "uprock", "locking", "fistpump"]
-- Rock / rebellion anthem -> mood "excited", actions: ["guitar", "headbang", "jump", "backflip"]
-- Romantic / devoted love -> mood "love", actions: ["sway", "blush", "kiss", "jazz", "wavedance"]
-- Chill study / late-night -> mood "chill", actions: ["relax", "sittingidle", "drink", "typing", "sway"]
-- Upbeat party / club -> mood "vibing", actions: ["dj_time", "disco", "salsa", "samba", "breakdance", "dance"]
+Pick the best matching mood, 4-5 animations that truly fit the song's **meaning, emotional theme, and genre**, an opening reaction, AND 3 lively mid-song thoughts (early groove, chorus/emotional peak, outro reflection) with their own matching mood and action.
+IMPORTANT: actions[0] MUST literally match the main mood (e.g., "sad" -> "sad", "angry"/"pout" -> "angry"/"pout", "shy" -> "bashful", "love" -> "sway" or "blush", "hype" -> "hiphop", "sleepy" -> "yawn" or "sleepy", "surprised" -> "surprised", "happy" -> "happy" or "laugh", "excited" -> "dance" or "cheer", "chill" -> "relax" or "sittingidle", "vibing" -> "disco" or "dj_time").
 
 Allowed moods: neutral, happy, excited, pout, smug, love, sleepy, thinking, surprised, proud, shy, sad, hype, chill, vibing
 Allowed actions: ${SONG_ANALYZE_ACTIONS.join(", ")}
 
-Return ONLY valid JSON:
-{"theme":"2-4 word theme","mood":"mood","actions":["a1","a2","a3","a4"],"reaction":"1 short sentence (<14 words) in character about the song's meaning/vibe","jp":"natural Japanese translation or empty string","icon":"1 emoji","color":"#hexcolor"}`;
+Return ONLY valid JSON (never use spelled-out vocal fillers like "Mmm", "Mnn", "Hmm", "Oh,", "Ooh", "Hmph", "*yawn*", "ふあぁ", "んー", "うーん", or leading "..."):
+{"theme":"2-4 word theme","mood":"mood","actions":["a1","a2","a3","a4"],"reaction":"1 short opening line (<14 words) in character","jp":"natural Japanese or empty string","icon":"1 emoji","color":"#hexcolor","thoughts":[{"en":"early song thought (<14 words)","jp":"natural Japanese or empty","mood":"mood","action":"action"},{"en":"chorus/peak thought (<14 words)","jp":"natural Japanese or empty","mood":"mood","action":"action"},{"en":"outro/lingering thought (<14 words)","jp":"natural Japanese or empty","mood":"mood","action":"action"}]}`;
 
   try {
     const res = await Promise.race([
@@ -1309,12 +1615,12 @@ Return ONLY valid JSON:
         model: getConfiguredModel(),
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         config: {
-          maxOutputTokens: 180,
+          maxOutputTokens: 420,
           responseMimeType: "application/json",
           thinkingConfig: { thinkingLevel: "minimal" },
         },
       }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 4500)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 6500)),
     ]);
     const cleaned = String(res?.text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
     const parsed = JSON.parse(cleaned);
@@ -1323,7 +1629,23 @@ Return ONLY valid JSON:
       .map((a) => String(a || "").toLowerCase().trim())
       .filter((a) => SONG_ANALYZE_SET.has(a))
       .slice(0, 6);
-    if (!actions.length) return null;
+    if (!actions.length) return fallbackCached;
+
+    const thoughts = (Array.isArray(parsed.thoughts) ? parsed.thoughts : [])
+      .map((t) => {
+        const en = stripControlChars(t?.en || "").slice(0, 140);
+        if (!en) return null;
+        const tm = VALID_MOODS.has(t?.mood) ? t.mood : mood;
+        const ta = String(t?.action || "").toLowerCase().trim();
+        return {
+          en,
+          jp: typeof t?.jp === "string" ? t.jp.trim().slice(0, 160) : "",
+          mood: tm,
+          action: SONG_ANALYZE_SET.has(ta) ? ta : actions[0],
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 3);
 
     const result = {
       theme: stripControlChars(parsed.theme || "Vibe").slice(0, 40),
@@ -1331,6 +1653,7 @@ Return ONLY valid JSON:
       actions,
       reaction: stripControlChars(parsed.reaction || "").slice(0, 140),
       jp: typeof parsed.jp === "string" ? parsed.jp.trim().slice(0, 160) : "",
+      thoughts,
       icon: stripControlChars(parsed.icon || "♪").slice(0, 4) || "♪",
       color: /^#[0-9a-f]{6}$/i.test(String(parsed.color || "")) ? parsed.color : "#2d7d72",
       savedAt: new Date().toISOString(),
@@ -1341,16 +1664,13 @@ Return ONLY valid JSON:
       delete songVibeCache[keys[0]];
     }
     saveJsonFile(SONG_VIBES_PATH, songVibeCache);
-    return {
-      ...result,
-      jp: persona === "jarvis" || !/^ja-JP/i.test(personaVoices[persona] || "") ? "" : result.jp,
-    };
+    return formatSongVibeForPersona(result, persona);
   } catch (err) {
     const msg = String(err?.message || err || "");
     if (/429|quota|rate|resource_exhausted/i.test(msg)) {
       songVibeCooldownUntil = Date.now() + 60000;
     }
-    return null;
+    return fallbackCached;
   }
 });
 
@@ -1374,6 +1694,7 @@ ipcMain.handle("system:idle-time", (event) => {
 
 ipcMain.handle("persona:set", (_event, persona) => {
   if (persona === "jarvis" || persona === "frieren" || persona === "maomao") {
+    if (persona !== activePersona) closeLiveSession("persona-switch");
     activePersona = persona;
   }
   return {
@@ -1767,10 +2088,44 @@ async function synthesizeWithPool(voice, line, prosody) {
   }
 }
 
+function sanitizeForTts(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  // Strip roleplay stage directions (*yawn*, *sigh*, (chuckles), etc.)
+  s = s.replace(/\*[^*]{1,32}\*/g, " ").replace(/\([^)]{1,24}\)/g, " ");
+  // Strip leading ellipses & repeated Japanese/ASCII filler sounds that neural TTS pronounces awkwardly
+  s = s
+    .replace(/^(?:\.{2,}|…+|—+|-+)\s*/g, "")
+    .replace(
+      /^(?:(?:m+m+|m+n+|n+n+|h+m+|h+mph|o+o+h+|a+a+h+|e+h+|u+g+h+|u+h+|u+m+|pfft|heh+|fua+|muah|boing)[.!?,…—\-\s]+)+/i,
+      ""
+    )
+    .replace(
+      /^(?:(?:oh|ah)(?:[,….\s]+|—+))(?=\S)/i,
+      ""
+    )
+    .replace(
+      /^(?:(?:ふあ+ぁ*|ふぁ+あ*|ふ[うぅ]+ん?|ん+ー+|んん+|うー+ん+|む[うぅ]+|ふん|ふふん|ちゅ|ぴょん|わあ|ん(?=[、。,…\s]))[、。,.!?…—\-\s]*)+/g,
+      ""
+    )
+    // Collapse inline stretched vocal fillers & choppy ellipses into clean breath pauses
+    .replace(/(?:\.{2,}|…+)\s*/g, ", ")
+    .replace(/\b(?:m+m{1,}|m+n+|h+m{1,}|h+mph|fua+)\b[,.\s]*/gi, "")
+    .replace(/[,、]+\s*([.!?。！？])/g, "$1")
+    .replace(/^(?:[,、.。\s—\-])+/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  // Capitalize first ASCII letter if we trimmed a leading filler
+  if (/^[a-z]/.test(s)) {
+    s = s[0].toUpperCase() + s.slice(1);
+  }
+  return s;
+}
+
 ipcMain.handle("voice:speak", async (event, text, langHint, moodHint) => {
   if (!isTrustedSender(event)) return { error: true, message: "Blocked sender" };
   if (!isVoiceEnabled()) return { skipped: true };
-  const line = String(text || "").trim();
+  const line = sanitizeForTts(text);
   if (!line) return { skipped: true };
 
   let voice = pickVoiceForText(line, String(langHint || "").toLowerCase());
@@ -1996,7 +2351,9 @@ ipcMain.handle("model:pick", (event) => {
   return openModelPicker();
 });
 
-ipcMain.handle("chat:clear", () => {
+ipcMain.handle("chat:clear", (event) => {
+  if (!isTrustedSender(event)) return { ok: false };
+  maybeExtractEpisodicMemory(activePersona, true);
   interactionIds[activePersona] = null;
   chatHistories[activePersona] = [];
   return { ok: true };
@@ -2008,7 +2365,9 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
   if (!prompt) {
     return activePersona === "jarvis"
       ? { text: "Standing by whenever you are ready, sir.", mood: "neutral", action: "idle" }
-      : { text: "...Did you want to ask me something?", mood: "thinking", action: "tilt" };
+      : activePersona === "maomao"
+        ? { text: "Did you want to ask me something?", jp: "何か聞きたいことがあるのかしら？", mood: "thinking", action: "tilt", lang: "en" }
+        : { text: "...Did you want to ask me something?", mood: "thinking", action: "tilt" };
   }
 
   const client = await getGenAIClient();
@@ -2026,13 +2385,21 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
   // Avoid gemini-3.1-flash-lite-preview hanging under 503 load, and enforce a hard 5s per-model timeout!
   const modelChain = [...new Set([primaryModel, "gemini-3.5-flash-lite", "gemini-3-flash-preview"])];
   const persona = activePersona;
-  const wantsJp = persona !== "jarvis" && /^ja-JP/i.test(personaVoices[persona] || "");
+  const wantsJp = persona !== "jarvis" && wantsJapanesePersonaVoice(persona);
   try {
     const basePrompt = PERSONA_PROMPTS[persona] || PERSONA_PROMPTS.frieren;
     const voiceModeRule = wantsJp
-      ? `\n- **CURRENT VOICE MODE: JAPANESE.** You MUST output a non-empty, natural Japanese "jp" string (kanji/kana, NO English or romaji) conveying the exact same meaning as your English "text". Never omit "jp".`
+      ? `\n- **CURRENT VOICE MODE: ENGLISH TEXT + JAPANESE VOICE.** Write "text" 100% in **English** (NO Japanese characters in "text"). You MUST output a non-empty, natural Japanese "jp" string (kanji/kana, NO English or romaji) conveying the exact same meaning for TTS voice.`
       : `\n- **CURRENT VOICE MODE: ENGLISH.** Leave "jp" as "".`;
-    const systemInstruction = basePrompt + voiceModeRule + getUserProfilePrompt() + getMemoryPrompt();
+    const situationalPrompt = await getSituationalContextPrompt();
+    const systemInstruction =
+      basePrompt +
+      voiceModeRule +
+      getUserProfilePrompt() +
+      getMemoryPrompt() +
+      getEpisodicMemoryPrompt() +
+      getEmotionalStatePrompt(persona) +
+      situationalPrompt;
     const history = chatHistories[persona] || (chatHistories[persona] = []);
     const contents = [
       ...history,
@@ -2179,21 +2546,21 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
     }
     // Strict server-side guard:
     // - English voice selected -> never return Japanese TTS text.
-    // - Japanese voice selected -> guarantee a natural Japanese "jp" string even if the model omitted it!
+    // - Japanese voice selected (always true for Maomao) -> keep "text" in English and guarantee natural Japanese "jp" for TTS!
     if (!wantsJp) {
       parsed.jp = "";
     } else if (!JP_SCRIPT_RE.test(parsed.jp || "") && parsed.text && parsed.text !== "...") {
       try {
         const tone = persona === "maomao"
-          ? "Maomao's sharp, wry, casual anime voice (plain form like 〜ね, 〜だわ, 〜よ, ふん)"
+          ? "Maomao's sharp, wry, casual anime voice (plain form like 〜ね, 〜だわ, 〜よ, 〜かしら)"
           : "Frieren's calm, understated, sleepy anime voice (plain form like 〜だね, 〜だよ, 〜かな)";
         const tr = await Promise.race([
           client.models.generateContent({
             model: "gemini-3.5-flash-lite",
             contents: [{ role: "user", parts: [{ text: parsed.text }] }],
             config: {
-              systemInstruction: `Translate the English line into natural spoken Japanese in ${tone}. Output ONLY the Japanese line (no quotes, no romaji, no English).`,
-              maxOutputTokens: 160,
+              systemInstruction: `Translate the English line into natural spoken Japanese in ${tone}. Output ONLY the Japanese line (no quotes, no romaji, no English words).`,
+              maxOutputTokens: 180,
               thinkingConfig: { thinkingLevel: "minimal" },
             },
           }),
@@ -2205,9 +2572,32 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
         // Leave parsed.jp as-is if fallback translation times out
       }
     }
+    // Never leave Japanese characters in Maomao's displayed "text" subtitle!
+    if (persona === "maomao" && JP_SCRIPT_RE.test(parsed.text || "")) {
+      try {
+        const enTr = await Promise.race([
+          client.models.generateContent({
+            model: "gemini-3.5-flash-lite",
+            contents: [{ role: "user", parts: [{ text: parsed.text }] }],
+            config: {
+              systemInstruction: "Translate the Japanese line into short, natural English in Maomao's wry, blunt voice. Output ONLY the English line (no quotes, no Japanese).",
+              maxOutputTokens: 160,
+              thinkingConfig: { thinkingLevel: "minimal" },
+            },
+          }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 3500)),
+        ]);
+        const enOut = String(enTr?.text || "").trim().replace(/^["「『]|["」』]$/g, "");
+        if (enOut && !JP_SCRIPT_RE.test(enOut)) parsed.text = enOut;
+      } catch {
+        // Keep parsed.text as-is if fallback times out
+      }
+    }
     delete parsed.commands;
     appendChatHistory("user", persona, prompt);
     appendChatHistory("assistant", persona, parsed.text);
+    updatePersonaState(persona, parsed.mood, parsed.text);
+    scheduleEpisodicSummary(persona);
     return parsed;
   } catch (err) {
     const msg = String(err?.message || err || "");
@@ -2217,6 +2607,7 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
           persona === "jarvis"
             ? "Rate limit reached on the free tier, sir. I'll be back online momentarily."
             : "The free-tier mana pool needs a moment to recover. Let's try again in a bit.",
+        jp: persona === "maomao" ? "少し混み合ってるみたいね。少し待ってからまた話しかけて。" : "",
         mood: "sleepy",
         action: "sleep",
         error: true,
@@ -2225,6 +2616,7 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
     if (/401|403|api[_ ]?key|unauthenticated/i.test(msg)) {
       return {
         text: "That GEMINI_API_KEY didn't seem to work. Double-check your .env file.",
+        jp: persona === "maomao" ? "APIキーがうまく動かなかったわ。.envを確認してみて。" : "",
         mood: "surprised",
         action: "tilt",
         error: true,
@@ -2235,10 +2627,370 @@ ipcMain.handle("chat:send", async (event, userMessage) => {
         persona === "jarvis"
           ? `Minor anomaly detected: ${msg.slice(0, 120)}`
           : `Something fizzled in the spell: ${msg.slice(0, 120)}`,
+      jp: persona === "maomao" ? "ちょっと調子が悪かったみたいね。もう一回試してみて。" : "",
       mood: "sad",
       action: "tilt",
       error: true,
     };
+  }
+});
+
+// --- Gemini Live Free-Tier Bidirectional WebSocket Bridge (gemini-4-live) ---
+let liveSession = null;
+let livePersona = null;
+let liveActive = false;
+let liveSawAudioThisTurn = false;
+let liveUserTranscriptBuf = "";
+let liveModelTranscriptBuf = "";
+
+function emitLive(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function getLiveVoiceName(persona) {
+  if (persona === "maomao") return (process.env.GEMINI_LIVE_VOICE_MAOMAO || "Fola").trim() || "Fola";
+  if (persona === "jarvis") return (process.env.GEMINI_LIVE_VOICE_JARVIS || "Fola").trim() || "Fola";
+  return (process.env.GEMINI_LIVE_VOICE_FRIEREN || "Fola").trim() || "Fola";
+}
+
+function isTinyZeroPcm(b64) {
+  if (!b64) return true;
+  const buf = Buffer.from(b64, "base64");
+  if (buf.length <= 4) {
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] !== 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function buildLiveTools() {
+  return [
+    {
+      functionDeclarations: [
+        {
+          name: "set_mood_action",
+          behavior: "NON_BLOCKING",
+          description: "Update the 3D companion's visible facial mood and body animation right now.",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              mood: {
+                type: "STRING",
+                enum: [...VALID_MOODS],
+              },
+              action: {
+                type: "STRING",
+                enum: ["idle", "wave", "nod", "thumbsup", "laugh", "shrug", "tilt", "jump", "pout", "bashful", "armscrossed", "dance", "sway", "spin", "cheer", "wink", "smirk", "kiss", "sleepy", "sad"],
+              },
+            },
+            required: ["mood", "action"],
+          },
+        },
+        {
+          name: "remember_fact",
+          behavior: "NON_BLOCKING",
+          description: "Save a durable personal fact about the user to permanent memory.",
+          parameters: {
+            type: "OBJECT",
+            properties: { fact: { type: "STRING" } },
+            required: ["fact"],
+          },
+        },
+        {
+          name: "look_at_screen",
+          behavior: "NON_BLOCKING",
+          description: "Capture and analyze what is currently on the user's Windows screen.",
+          parameters: {
+            type: "OBJECT",
+            properties: { question: { type: "STRING" } },
+            required: ["question"],
+          },
+        },
+        {
+          name: "control_music",
+          behavior: "NON_BLOCKING",
+          description: "Control Spotify playback (play a song/artist/playlist, pause, resume, next, prev).",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              action: { type: "STRING", enum: ["play", "pause", "resume", "next", "prev"] },
+              query: { type: "STRING" },
+            },
+            required: ["action"],
+          },
+        },
+        {
+          name: "open_app",
+          behavior: "NON_BLOCKING",
+          description: "Open an installed Windows application by name.",
+          parameters: {
+            type: "OBJECT",
+            properties: { app: { type: "STRING" } },
+            required: ["app"],
+          },
+        },
+      ],
+    },
+  ];
+}
+
+async function buildLiveSystemInstruction(persona) {
+  const situational = await getSituationalContextPrompt();
+  const basePersona = persona === "maomao"
+    ? `You are Maomao from The Apothecary Diaries, speaking live on the user's Windows desktop. Clever, wry, blunt, dryly observant, fond of herbs, poisons, mysteries, and snacks. STRICT JAPANESE ONLY (NO ENGLISH sentences or romaji; speak 100% in natural Japanese with plain form like 〜ね, 〜かしら, 〜だけど). Keep replies short (1–2 natural spoken sentences). Never say spelled-out vocal fillers like ふあぁ, ふうん, うーん, んー.`
+    : persona === "jarvis"
+      ? `You are J.A.R.V.I.S., Tony Stark's refined, polite, dryly witty British AI assistant speaking live on the user's Windows desktop. Concise (1–2 crisp spoken sentences), occasionally saying "sir". Reply in English by default.`
+      : `You are Frieren from Frieren: Beyond Journey's End, speaking live on the user's Windows desktop. Calm, warm underneath, slightly deadpan, curious about small human moments. Keep replies short (1–2 natural spoken sentences). Avoid vocal fillers like Mmm, Mnn, Hmm. Reply in English by default (or Japanese if the user speaks Japanese).`;
+
+  return (
+    basePersona +
+    `\nThis is a real-time spoken voice call: reply directly with natural speech (NO JSON, NO markdown, NO stage directions like *yawn*). You can call set_mood_action occasionally so your 3D body expresses your mood while talking.` +
+    getUserProfilePrompt() +
+    getMemoryPrompt() +
+    getEpisodicMemoryPrompt() +
+    getEmotionalStatePrompt(persona) +
+    situational
+  );
+}
+
+async function handleLiveToolCall(toolCall) {
+  const calls = Array.isArray(toolCall?.functionCalls) ? toolCall.functionCalls : [];
+  if (!calls.length || !liveSession) return;
+  const responses = [];
+  for (const fc of calls) {
+    const name = String(fc?.name || "");
+    const args = fc?.args || {};
+    let result = { ok: true };
+    try {
+      if (name === "set_mood_action") {
+        const mood = VALID_MOODS.has(args.mood) ? args.mood : "neutral";
+        const action = VALID_ACTIONS.has(args.action) ? args.action : "nod";
+        emitLive("live:action", { mood, action });
+        result = { ok: true, mood, action };
+      } else if (name === "remember_fact") {
+        const fact = stripControlChars(args.fact || "").slice(0, 300);
+        if (fact) {
+          const list = loadMemory();
+          list.push({ id: Date.now(), fact, savedAt: new Date().toLocaleDateString() });
+          saveMemory(list);
+          result = { ok: true, saved: fact };
+        }
+      } else if (name === "look_at_screen") {
+        const desc = await analyzeScreen(args.question || "Briefly describe the screen.", livePersona || activePersona);
+        result = { ok: true, screen: String(desc || "").slice(0, 500) };
+      } else if (name === "control_music") {
+        const act = String(args.action || "").toLowerCase();
+        const cmd = act === "play" && args.query
+          ? { type: "play_song", query: String(args.query), kind: "track", platform: "spotify" }
+          : { type: "spotify_control", action: act };
+        const outcome = await executeCommands([cmd], { persona: livePersona || activePersona });
+        result = { ok: true, note: outcome?.overrideText || outcome?.notes?.join("; ") || "Done" };
+      } else if (name === "open_app") {
+        const outcome = await executeCommands([{ type: "open_app", app: String(args.app || "") }], { persona: livePersona || activePersona });
+        result = { ok: true, note: outcome?.overrideText || outcome?.notes?.join("; ") || "Done" };
+      }
+    } catch (err) {
+      result = { ok: false, error: String(err?.message || err).slice(0, 140) };
+    }
+    responses.push({
+      id: fc.id,
+      name,
+      response: result,
+    });
+  }
+  try {
+    liveSession?.sendToolResponse({ functionResponses: responses });
+  } catch {
+    // Session already closed
+  }
+}
+
+function closeLiveSession(reason = "closed") {
+  const hadSession = Boolean(liveSession || liveActive);
+  liveActive = false;
+  if (liveSession) {
+    try {
+      liveSession.close();
+    } catch {
+      // Already closed
+    }
+    liveSession = null;
+  }
+  if (hadSession) {
+    if (livePersona) scheduleEpisodicSummary(livePersona);
+    livePersona = null;
+    liveSawAudioThisTurn = false;
+    liveUserTranscriptBuf = "";
+    liveModelTranscriptBuf = "";
+    emitLive("live:state", { active: false, reason });
+  }
+}
+
+ipcMain.handle("live:start", async (event) => {
+  if (!isTrustedSender(event)) return { ok: false, message: "Blocked sender" };
+  closeLiveSession("restarting");
+  const client = await getGenAIClient();
+  if (!client) {
+    return { ok: false, message: "Add your GEMINI_API_KEY in .env first." };
+  }
+  const persona = activePersona;
+  try {
+    const systemInstruction = await buildLiveSystemInstruction(persona);
+    const voiceName = getLiveVoiceName(persona);
+    livePersona = persona;
+    liveActive = true;
+    liveSawAudioThisTurn = false;
+    liveUserTranscriptBuf = "";
+    liveModelTranscriptBuf = "";
+
+    const session = await client.live.connect({
+      model: "gemini-4-live",
+      config: {
+        responseModalities: ["AUDIO"],
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName },
+          },
+        },
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        tools: buildLiveTools(),
+      },
+      callbacks: {
+        onmessage: (response) => {
+          if (response?.toolCall) {
+            handleLiveToolCall(response.toolCall);
+          }
+          const sc = response?.serverContent;
+          if (!sc) return;
+
+          if (sc.interrupted) {
+            liveSawAudioThisTurn = false;
+            liveModelTranscriptBuf = "";
+            emitLive("live:interrupted");
+          }
+
+          if (sc.inputTranscription?.text) {
+            const chunk = String(sc.inputTranscription.text);
+            liveUserTranscriptBuf += chunk;
+            emitLive("live:transcript", { source: "user", text: liveUserTranscriptBuf.trim(), chunk });
+          }
+
+          if (sc.modelTurn?.parts) {
+            for (const part of sc.modelTurn.parts) {
+              const data = part?.inlineData?.data;
+              if (!data) continue;
+              if (!liveSawAudioThisTurn && isTinyZeroPcm(data)) continue;
+              liveSawAudioThisTurn = true;
+              emitLive("live:audio", data);
+            }
+          }
+
+          if (sc.outputTranscription?.text) {
+            const chunk = String(sc.outputTranscription.text);
+            liveModelTranscriptBuf += chunk;
+            emitLive("live:transcript", { source: "model", text: liveModelTranscriptBuf.trim(), chunk });
+          }
+
+          const isDone =
+            sc.interactionStatus === "IDLE" ||
+            (!sc.interactionStatus && (sc.turnComplete || sc.generationComplete));
+          if (isDone) {
+            const uFinal = liveUserTranscriptBuf.trim();
+            const mFinal = liveModelTranscriptBuf.trim();
+            if (uFinal) appendChatHistory("user", persona, uFinal);
+            if (mFinal) {
+              appendChatHistory("assistant", persona, mFinal);
+              updatePersonaState(persona, "neutral", mFinal);
+              const hist = chatHistories[persona] || (chatHistories[persona] = []);
+              if (uFinal) hist.push({ role: "user", parts: [{ text: uFinal }] });
+              hist.push({ role: "model", parts: [{ text: JSON.stringify({ text: mFinal, mood: "neutral", action: "idle" }) }] });
+              if (hist.length > MAX_HISTORY_MESSAGES) hist.splice(0, hist.length - MAX_HISTORY_MESSAGES);
+            }
+            liveSawAudioThisTurn = false;
+            liveUserTranscriptBuf = "";
+            liveModelTranscriptBuf = "";
+            emitLive("live:turn-complete");
+          }
+        },
+        onerror: (err) => {
+          const msg = String(err?.message || err || "Live connection error").slice(0, 140);
+          emitLive("live:error", msg);
+          closeLiveSession("error");
+        },
+        onclose: () => {
+          if (liveActive) closeLiveSession("closed");
+        },
+      },
+    });
+
+    if (!liveActive) {
+      try { session.close(); } catch { /* ignore */ }
+      return { ok: false, message: "Session cancelled." };
+    }
+    liveSession = session;
+
+    // Seed recent text conversation history cleanly (gemini-4-live supports history seeding!)
+    const recentHist = (chatHistories[persona] || []).slice(-8);
+    if (recentHist.length) {
+      try {
+        const turns = recentHist.map((h) => {
+          const raw = h.parts?.[0]?.text || "";
+          let txt = raw;
+          if (h.role === "model") {
+            try { txt = JSON.parse(raw)?.text || raw; } catch { /* keep raw */ }
+          }
+          return { role: h.role, parts: [{ text: stripControlChars(txt).slice(0, 300) }] };
+        }).filter((t) => t.parts[0].text);
+        if (turns.length) {
+          session.sendClientContent({ turns, turnComplete: false });
+        }
+      } catch {
+        // Non-fatal if history seed rejected
+      }
+    }
+
+    emitLive("live:state", { active: true, persona, model: "gemini-4-live" });
+    return { ok: true, persona, model: "gemini-4-live", voiceName };
+  } catch (err) {
+    const msg = String(err?.message || err || "Failed to connect").slice(0, 160);
+    closeLiveSession("error");
+    return { ok: false, message: msg };
+  }
+});
+
+ipcMain.handle("live:stop", (event) => {
+  if (!isTrustedSender(event)) return { ok: false };
+  closeLiveSession("user");
+  return { ok: true };
+});
+
+ipcMain.on("live:audio", (event, pcm16kB64) => {
+  if (!isTrustedSender(event) || !liveSession || !liveActive || typeof pcm16kB64 !== "string" || !pcm16kB64) return;
+  try {
+    liveSession.sendRealtimeInput({
+      audio: { data: pcm16kB64, mimeType: "audio/pcm;rate=16000" },
+    });
+  } catch {
+    closeLiveSession("error");
+  }
+});
+
+ipcMain.handle("live:text", (event, text) => {
+  if (!isTrustedSender(event) || !liveSession || !liveActive) return { ok: false };
+  const clean = stripControlChars(text).slice(0, 2000);
+  if (!clean) return { ok: false };
+  try {
+    liveSession.sendRealtimeInput({ text: clean });
+    return { ok: true };
+  } catch (err) {
+    closeLiveSession("error");
+    return { ok: false, message: String(err?.message || err).slice(0, 120) };
   }
 });
 
@@ -2290,6 +3042,7 @@ app.whenReady().then(() => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  closeLiveSession("quit");
   closeAllTtsInstances();
 });
 

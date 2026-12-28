@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld("frierenAPI", {
   getBattery: () => ipcRenderer.invoke("system:battery"),
   getIdleTime: () => ipcRenderer.invoke("system:idle-time"),
   checkFocusApp: () => ipcRenderer.invoke("focus:check"),
+  getContext: () => ipcRenderer.invoke("context:get"),
   sendChat: (message) => ipcRenderer.invoke("chat:send", message),
   speakText: (text, lang, mood) => ipcRenderer.invoke("voice:speak", text, lang, mood),
   transcribeAudio: (wavBase64) => ipcRenderer.invoke("voice:transcribe", wavBase64),
@@ -35,6 +36,11 @@ contextBridge.exposeInMainWorld("frierenAPI", {
   getVoiceprint: () => ipcRenderer.invoke("voiceprint:get"),
   saveVoiceprint: (vp) => ipcRenderer.invoke("voiceprint:save", vp),
   clearVoiceprint: () => ipcRenderer.invoke("voiceprint:clear"),
+  // Gemini Live (Free tier gemini-4-live WebSocket voice chat)
+  liveStart: () => ipcRenderer.invoke("live:start"),
+  liveStop: () => ipcRenderer.invoke("live:stop"),
+  liveSendAudio: (pcm16kB64) => ipcRenderer.send("live:audio", pcm16kB64),
+  liveSendText: (text) => ipcRenderer.invoke("live:text", text),
   // Events
   onAlwaysOnTopChange: (cb) => ipcRenderer.on("state:always-on-top", (_e, v) => cb(v)),
   onGhostChange: (cb) => ipcRenderer.on("state:ghost-mode", (_e, v) => cb(v)),
@@ -48,4 +54,11 @@ contextBridge.exposeInMainWorld("frierenAPI", {
   onLoadModel: (cb) => ipcRenderer.on("model:load", (_e, info) => cb(info)),
   onResetBuiltin: (cb) => ipcRenderer.on("model:reset-builtin", () => cb()),
   onChatCleared: (cb) => ipcRenderer.on("chat:cleared", () => cb()),
+  onLiveState: (cb) => ipcRenderer.on("live:state", (_e, st) => cb(st)),
+  onLiveAudio: (cb) => ipcRenderer.on("live:audio", (_e, b64) => cb(b64)),
+  onLiveTranscript: (cb) => ipcRenderer.on("live:transcript", (_e, payload) => cb(payload)),
+  onLiveInterrupted: (cb) => ipcRenderer.on("live:interrupted", () => cb()),
+  onLiveTurnComplete: (cb) => ipcRenderer.on("live:turn-complete", () => cb()),
+  onLiveAction: (cb) => ipcRenderer.on("live:action", (_e, payload) => cb(payload)),
+  onLiveError: (cb) => ipcRenderer.on("live:error", (_e, msg) => cb(msg)),
 });

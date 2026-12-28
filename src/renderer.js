@@ -21,6 +21,7 @@ const chatInput = document.getElementById("chatInput");
 const btnSend = document.getElementById("btnSend");
 const btnMic = document.getElementById("btnMic");
 const btnSwap = document.getElementById("btnSwap");
+const btnLive = document.getElementById("btnLive");
 const btnWake = document.getElementById("btnWake");
 const btnVoice = document.getElementById("btnVoice");
 const btnPin = document.getElementById("btnPin");
@@ -30,6 +31,7 @@ const btnLoadModel = document.getElementById("btnLoadModel");
 const btnClose = document.getElementById("btnClose");
 const nowPlayingEl = document.getElementById("nowPlaying");
 const nowPlayingText = document.getElementById("nowPlayingText");
+const nowPlayingFill = document.getElementById("nowPlayingFill");
 const transcriptPill = document.getElementById("transcriptPill");
 const ghostPill = document.getElementById("ghostPill");
 const slashMenu = document.getElementById("slashMenu");
@@ -53,6 +55,7 @@ const optVoiceFrieren = document.getElementById("optVoiceFrieren");
 const optVoiceMaomao = document.getElementById("optVoiceMaomao");
 const optVoiceJarvis = document.getElementById("optVoiceJarvis");
 const optSpeakerLock = document.getElementById("optSpeakerLock");
+const optLiveMode = document.getElementById("optLiveMode");
 const btnEnrollVoice = document.getElementById("btnEnrollVoice");
 const btnClearVoice = document.getElementById("btnClearVoice");
 const btnTestVoice = document.getElementById("btnTestVoice");
@@ -195,12 +198,94 @@ let currentHtmlAudio = null;
 let audioSamples = null;
 let freqData = null;
 let isAudioPlaying = false;
+let isSpeakingActive = false;
+let dialogueHoldUntil = 0;
+let pendingDialogues = [];
 let voiceEnabled = true;
 let speechSeq = 0;
+
+function isDialogueInProgress() {
+  return isSpeakingActive || isAudioPlaying || talkTimer > 0 || performance.now() < dialogueHoldUntil;
+}
+
+function clearPendingDialogues() {
+  pendingDialogues = [];
+}
+
+function runQueuedDialogue(item) {
+  if (!item) return;
+  if (typeof item.isValid === "function" && !item.isValid()) return;
+  if (typeof item.onShow === "function") item.onShow();
+  if (item.text) {
+    setBubble(item.text, item.mood || "neutral", false);
+  }
+  if (item.action) {
+    triggerAction(item.action, item.actionDur || 3.2);
+  }
+  if (item.badge?.sym) {
+    if (activePersona === "jarvis" && jarvisCore) {
+      jarvisCore.showReaction(item.badge.sym, item.badge.dur || 3.2, item.badge.color);
+    } else {
+      showFrierenReaction(item.badge.sym, item.badge.dur || 3.2, item.badge.color);
+    }
+  }
+  if (item.chime) {
+    playChime(item.chime, Boolean(item.chimeQuiet));
+  }
+  if (item.speak && voiceEnabled && !isSleepMode && !focusPaused) {
+    if (item.jp !== undefined) {
+      speakSubtitled(item.text, item.jp, item.mood || activeMood);
+    } else {
+      speakReply(item.text, item.lang, item.mood || activeMood);
+    }
+  }
+}
+
+function drainPendingDialogues() {
+  if (!pendingDialogues.length) return;
+  if (isSleepMode || focusPaused || btnSend.disabled || manualListening || isDialogueInProgress()) {
+    return;
+  }
+  const peek = pendingDialogues[0];
+  if (isUserTypingActively() && /^(?:music-thought|session-checkin|idle)$/.test(peek?.tag || "")) {
+    return;
+  }
+  while (pendingDialogues.length > 0) {
+    const next = pendingDialogues.shift();
+    if (typeof next.isValid === "function" && !next.isValid()) {
+      continue;
+    }
+    runQueuedDialogue(next);
+    break;
+  }
+}
+
+function enqueueCompanionDialogue(item) {
+  if (!item) return;
+  if (typeof item.isValid === "function" && !item.isValid()) return;
+  if (!isSleepMode && !focusPaused && !btnSend.disabled && !manualListening && !isDialogueInProgress()) {
+    runQueuedDialogue(item);
+    return;
+  }
+  // Keep at most 1 queued item per tag so rapid skips/events never pile up stale lines
+  if (item.tag) {
+    const idx = pendingDialogues.findIndex((p) => p.tag === item.tag);
+    if (idx !== -1) pendingDialogues.splice(idx, 1);
+  }
+  pendingDialogues.push(item);
+  if (pendingDialogues.length > 3) {
+    pendingDialogues.shift();
+  }
+}
+
+setInterval(drainPendingDialogues, 250);
 
 function stopSpeaking() {
   speechSeq++;
   isAudioPlaying = false;
+  isSpeakingActive = false;
+  dialogueHoldUntil = 0;
+  clearPendingDialogues();
   talkTimer = 0;
   if (currentAudioSource) {
     try {
@@ -271,14 +356,10 @@ const personaVoicesMap = {
 };
 
 function wantsJapaneseVoice() {
+  if (activePersona === "maomao") return true;
   if (activePersona === "jarvis") return false;
   const v = personaVoicesMap[activePersona] || currentVoiceName || "";
-  return (
-    /^ja-JP/i.test(v) ||
-    v.startsWith("voicevox:") ||
-    v === "gemini-design:maomao" ||
-    v === "gemini-replicated:maomao"
-  );
+  return /^ja-JP/i.test(v) || v.startsWith("voicevox:");
 }
 
 function speakSubtitled(enText, jpText, moodHint, fallbackLang) {
@@ -361,6 +442,7 @@ async function speakReply(text, lang, moodHint) {
   const chunks = splitIntoSpeechChunks(text);
   if (!chunks.length) return;
   const seq = ++speechSeq;
+  isSpeakingActive = true;
   const mood = moodHint || activeMood;
 
   // Fire ALL sentence requests in parallel immediately so chunk 1 plays while chunk 2+ synthesize!
@@ -425,14 +507,23 @@ async function speakReply(text, lang, moodHint) {
 
     if (seq === speechSeq) {
       isAudioPlaying = false;
+      isSpeakingActive = false;
       talkTimer = 0;
       lastTtsEndedAt = performance.now();
+      dialogueHoldUntil = Math.max(dialogueHoldUntil, lastTtsEndedAt + 350);
       if (wakeEnabled && conversationActive) {
         followUpUntil = performance.now() + ATTENTIVE_WINDOW_MS;
         updateMicUI();
       }
+      setTimeout(drainPendingDialogues, 380);
     }
   } catch (err) {
+    if (seq === speechSeq) {
+      isAudioPlaying = false;
+      isSpeakingActive = false;
+      talkTimer = 0;
+      setTimeout(drainPendingDialogues, 380);
+    }
     console.warn("TTS playback skipped:", err);
     moodTag.textContent = `${activeMood} · playback error`;
   }
@@ -715,6 +806,7 @@ async function switchPersonaLive(targetPersona) {
   frierenBedGroup.visible = false;
   restoreDefaultLighting();
   isWakingUp = false;
+  isStretchingByBed = false;
   avatarRoot.rotation.set(0, 0, 0);
   avatarRoot.position.set(0, 0, 0);
   if (targetPersona === "jarvis") {
@@ -733,11 +825,21 @@ async function switchPersonaLive(targetPersona) {
     }
   }
   updateMicUI();
+  // Re-react immediately with the new companion's thoughts, mood & actions if music is playing
+  lastTrackName = "";
+  currentSongAnalysis = null;
+  pausedTrackKey = "";
+  firedThoughtIdx = -1;
+  setTimeout(() => { pollSpotifyNowPlaying(); }, 450);
 }
 
 async function sendMessageToCompanion(message) {
   const clean = String(message || "").trim();
   if (!clean || btnSend.disabled) return;
+  if (liveModeActive && !SLEEP_INTENT_RE.test(clean)) {
+    window.frierenAPI.liveSendText(clean);
+    return;
+  }
   const wantsSleep = SLEEP_INTENT_RE.test(clean);
   const wantsWake = WAKE_INTENT_RE.test(clean);
   if (isSleepMode && !wantsSleep) {
@@ -1302,8 +1404,11 @@ let cachedAutoModel = null;
 let cachedMaomaoModel = null;
 let isWakingUp = false;
 let wakeUpElapsed = 0;
-const WAKE_UP_DURATION = 4.2;
+const WAKE_UP_DURATION = 5.4;
 let wakeUpGreeted = false;
+let isStretchingByBed = false;
+const BED_SIDE_X = 1.12; // Right side of bed (bed rail ends at +0.75; nightstand occupies -1.08)
+const BED_SIDE_Z = 0.05;
 let drowsyAfterWakeTimer = 0;
 let activeMood = "neutral";
 let activeAction = "idle";
@@ -1510,6 +1615,7 @@ function restoreDefaultLighting() {
 }
 
 function enterSleepMode(announce = true) {
+  if (liveModeActive) stopLiveVoiceCall(false);
   // Always go completely silent immediately — never speak or pause music during sleep!
   stopSpeaking();
   actionTimer = 0;
@@ -1554,10 +1660,10 @@ function enterSleepMode(announce = true) {
 function getTimeOfDayGreeting(persona) {
   const hr = new Date().getHours();
   if (persona === "maomao") {
-    if (hr >= 5 && hr < 12) return "...Mmn. Good morning, Lindo. Give me a second... I haven't had tea yet.";
-    if (hr >= 12 && hr < 18) return "...Good afternoon. That was a surprisingly decent nap.";
-    if (hr >= 18) return "...Good evening, Lindo. Quiet hours like this are nice for brewing.";
-    return "...Hey, Lindo. Quiet hours like this are nice.";
+    if (hr >= 5 && hr < 12) return "Good morning, Lindo. Give me a second — I haven't had tea yet.";
+    if (hr >= 12 && hr < 18) return "Good afternoon. That was a surprisingly decent nap.";
+    if (hr >= 18) return "Good evening, Lindo. Quiet hours like this are nice for brewing.";
+    return "Hey, Lindo. Quiet hours like this are nice.";
   }
   if (persona === "jarvis") {
     if (hr >= 5 && hr < 12) return "Good morning, sir. Returning from deep-space standby.";
@@ -1565,24 +1671,24 @@ function getTimeOfDayGreeting(persona) {
     if (hr >= 18) return "Good evening, sir. All systems returning to nominal.";
     return "Good evening, sir — burning the midnight oil again, I see.";
   }
-  if (hr >= 5 && hr < 12) return "...Mmm, good morning, Lindo. Five more minutes next time.";
-  if (hr >= 12 && hr < 18) return "...Good afternoon, Lindo. Did I nap right through lunch?";
-  if (hr >= 18) return "...Good evening, Lindo. The sky's already dark.";
-  return "...Mmn, hey, Lindo. Quiet night.";
+  if (hr >= 5 && hr < 12) return "Good morning, Lindo. Five more minutes next time.";
+  if (hr >= 12 && hr < 18) return "Good afternoon, Lindo. Did I nap right through lunch?";
+  if (hr >= 18) return "Good evening, Lindo. The sky's already dark.";
+  return "Hey, Lindo. Quiet night.";
 }
 
 function getTimeOfDayGreetingJp(persona) {
   const hr = new Date().getHours();
   if (persona === "maomao") {
-    if (hr >= 5 && hr < 12) return "…ふぁあ。おはよう、リンド。まだお茶も飲んでないのに。";
-    if (hr >= 12 && hr < 18) return "…こんにちは。意外と悪くない昼寝だったわ。";
-    if (hr >= 18) return "…こんばんは、リンド。静かで調合日和ね。";
-    return "…ふうん、起きてるのね、リンド。静かな夜だわ。";
+    if (hr >= 5 && hr < 12) return "おはよう、リンド。まだお茶も飲んでないのに。";
+    if (hr >= 12 && hr < 18) return "こんにちは。意外と悪くない昼寝だったわ。";
+    if (hr >= 18) return "こんばんは、リンド。静かで調合日和ね。";
+    return "起きてるのね、リンド。静かな夜だわ。";
   }
-  if (hr >= 5 && hr < 12) return "…おはよう、リンド。次はあと5分だけ寝かせて。";
-  if (hr >= 12 && hr < 18) return "…こんにちは、リンド。お昼寝しすぎたかな。";
-  if (hr >= 18) return "…こんばんは、リンド。もうすっかり暗くなったね。";
-  return "…ん、リンド。静かな夜だね。";
+  if (hr >= 5 && hr < 12) return "おはよう、リンド。次はあと5分だけ寝かせて。";
+  if (hr >= 12 && hr < 18) return "こんにちは、リンド。お昼寝しすぎたかな。";
+  if (hr >= 18) return "こんばんは、リンド。もうすっかり暗くなったね。";
+  return "リンド、静かな夜だね。";
 }
 
 function exitSleepMode(announce = true) {
@@ -1606,31 +1712,34 @@ function exitSleepMode(announce = true) {
     // Mixamo get-up-from-bed -> drowsy yawn sequence (falls back to procedural wake-up if clips missing!)
     if (vrmMixer && vrmaClips.has("gettingup")) {
       isWakingUp = false;
+      isStretchingByBed = false;
       wakeUpElapsed = 0;
       wakeUpGreeted = false;
       drowsyAfterWakeTimer = 8.0;
       frierenBedGroup.visible = true;
       avatarRoot.rotation.set(0, 0, 0);
-      avatarRoot.position.set(0, 0.44, -0.12);
+      avatarRoot.position.set(BED_SIDE_X, 0, BED_SIDE_Z);
       currentVrm.scene.position.set(0, 0, 0);
       currentVrm.scene.rotation.set(0, currentVrm.meta?.metaVersion === "0" ? Math.PI : 0, 0);
       showFrierenReaction("zZz", 2.0, "#89add6");
-      setBubble("...Mmn... getting up...", "sleepy", false);
+      setBubble("Getting up...", "sleepy", false);
       playVrmaClip("gettingup", { loop: false, fade: 0.32 });
       const clipDur = vrmaClips.get("gettingup")?.duration || 2.8;
       actionTimer = Math.min(8.5, clipDur);
       actionDuration = actionTimer;
     } else {
       isWakingUp = true;
+      isStretchingByBed = false;
       wakeUpElapsed = 0;
       wakeUpGreeted = false;
       drowsyAfterWakeTimer = 6.0;
       frierenBedGroup.visible = true;
       showFrierenReaction("zZz", 1.6, "#89add6");
-      setBubble("...Mmn...", "sleepy", false);
+      setBubble("Hold on...", "sleepy", false);
     }
   } else {
     isWakingUp = false;
+    isStretchingByBed = false;
     wakeUpElapsed = 0;
     frierenBedGroup.visible = false;
     restoreDefaultLighting();
@@ -1936,6 +2045,9 @@ function stopVrmaToIdle() {
   }
 }
 
+const FIXED_SPRING_DT = 1 / 60;
+let springPhysicsAcc = 0;
+
 function stepVrmStable(vrm, dt) {
   if (!vrm) return;
   vrm.humanoid?.update();
@@ -1943,12 +2055,14 @@ function stepVrmStable(vrm, dt) {
   vrm.expressionManager?.update();
   vrm.nodeConstraintManager?.update();
   if (vrm.springBoneManager) {
-    // Sub-step Verlet hair/cloth spring physics at <= 1/60s so they stay silky-smooth at 30fps or brief dips
+    // Fixed 1/60s Verlet timestep so varying frame intervals never inject artificial hair/sleeve shaking!
     const clamped = Math.min(Math.max(dt, 0), 0.05);
-    const steps = Math.max(1, Math.ceil(clamped / (1 / 60)));
-    const subDt = clamped / steps;
-    for (let i = 0; i < steps; i++) {
-      vrm.springBoneManager.update(subDt);
+    springPhysicsAcc = Math.min(springPhysicsAcc + clamped, FIXED_SPRING_DT * 2.5);
+    let steps = 0;
+    while (springPhysicsAcc >= FIXED_SPRING_DT && steps < 2) {
+      vrm.springBoneManager.update(FIXED_SPRING_DT);
+      springPhysicsAcc -= FIXED_SPRING_DT;
+      steps++;
     }
   }
 }
@@ -2014,6 +2128,7 @@ frierenRxSprite.visible = false;
 scene.add(frierenRxSprite);
 
 let frierenFaceMeshes = [];
+let isMaomaoModelLoaded = false;
 const EXTRA_MORPH_KEYS = [
   "Fcl_BRW_Angry",
   "Fcl_BRW_Fun",
@@ -2466,6 +2581,7 @@ function clearCurrentModel() {
     currentVrm = null;
   }
   frierenFaceMeshes = [];
+  isMaomaoModelLoaded = false;
   currentGlb = null;
   builtinAvatar = null;
   jarvisCore = null;
@@ -2809,13 +2925,27 @@ async function loadExternalModel(url, displayName) {
 
     const vrm = gltf.userData?.vrm;
     if (vrm) {
+      const isMaomaoModel = /maomao/i.test(String(displayName || "")) || /maomao/i.test(String(url || ""));
+      isMaomaoModelLoaded = isMaomaoModel;
       vrm.scene.traverse((o) => {
         o.frustumCulled = false;
         // Tone down blinding white VRoid hair emissive & soften bright skin albedo for crisp facial readability
         if (o.isMesh && o.material) {
           const mats = Array.isArray(o.material) ? o.material : [o.material];
+          if (isMaomaoModel && mats.some((m) => /Tops_01_CLOTH_03/i.test(String(m?.name || "")))) {
+            // Hide broken overlapping diagonal sawtooth trim mesh baked in maomao.vrm
+            o.visible = false;
+            return;
+          }
           for (const mat of mats) {
             const mname = String(mat.name || "");
+            if (isMaomaoModel && /FaceBrow/i.test(mname)) {
+              // Keep Maomao's eyebrows softly visible through her straight bangs
+              mat.depthTest = false;
+              mat.transparent = true;
+              mat.opacity = 0.78;
+              o.renderOrder = 25;
+            }
             if (/hair/i.test(mname) && mat.emissive) {
               mat.emissiveIntensity = Math.min(mat.emissiveIntensity ?? 1, 0.22);
             }
@@ -2831,18 +2961,38 @@ async function loadExternalModel(url, displayName) {
           }
         }
       });
-      // Stabilize ultra-floppy VRoid hair/cloth spring joints so they never whip or tremble at idle
+      // Stabilize VRoid hair/cloth spring joints so they stay calm & silky with zero trembling or 180° flips
       if (vrm.springBoneManager?.joints) {
         for (const joint of vrm.springBoneManager.joints) {
           if (!joint?.settings) continue;
-          if (typeof joint.settings.stiffness === "number" && joint.settings.stiffness < 0.32) {
-            joint.settings.stiffness = 0.32;
+          const bName = String(joint.bone?.name || "");
+          const isUpwardSingularity =
+            joint._boneAxis &&
+            Math.abs(joint._boneAxis.y) > 0.96 &&
+            (joint.settings.gravityPower || 0) > 0.1 &&
+            !(joint.colliderGroups && joint.colliderGroups.length > 0);
+          if (isUpwardSingularity || /J_Sec_Hair1_10/i.test(bName)) {
+            // Prevents degenerate vertical strands (e.g. Frieren's Hair1_10) from flipping ~174° every frame
+            joint.settings.stiffness = 1.0;
+            joint.settings.dragForce = 1.0;
+            joint.settings.gravityPower = 0;
+            continue;
           }
-          if (typeof joint.settings.dragForce === "number" && joint.settings.dragForce < 0.55) {
-            joint.settings.dragForce = 0.55;
+          if (/TipSleeve/i.test(bName)) {
+            // Keep wide sleeve cuffs calm so they don't whip at idle
+            joint.settings.stiffness = Math.max(joint.settings.stiffness || 0, 0.78);
+            joint.settings.dragForce = Math.max(joint.settings.dragForce || 0, 0.88);
+            joint.settings.gravityPower = 0;
+            continue;
           }
-          if (typeof joint.settings.gravityPower === "number" && joint.settings.gravityPower > 0.35) {
-            joint.settings.gravityPower = 0.35;
+          if (typeof joint.settings.stiffness === "number" && joint.settings.stiffness < 0.58) {
+            joint.settings.stiffness = 0.58;
+          }
+          if (typeof joint.settings.dragForce === "number" && joint.settings.dragForce < 0.8) {
+            joint.settings.dragForce = 0.8;
+          }
+          if (typeof joint.settings.gravityPower === "number" && joint.settings.gravityPower > 0.16) {
+            joint.settings.gravityPower = 0.16;
           }
         }
       }
@@ -2851,8 +3001,12 @@ async function loadExternalModel(url, displayName) {
       VRMUtils.rotateVRM0(vrm);
       vrm.scene.rotation.set(0, vrm.meta?.metaVersion === "0" ? Math.PI : 0, 0);
       applyNaturalIdlePose(vrm);
+      springPhysicsAcc = 0;
+      vrm.springBoneManager?.reset?.();
       resetVrmSprings();
-      frierenFaceMeshes = collectFrierenFaceMeshes(vrm);
+      // Maomao's VRM Fcl_ALL_* expressions already move brows/eyes/mouth together;
+      // stacking Frieren's additive Fcl_BRW_*/Fcl_MTH_* morphs causes jaw/brow clipping.
+      frierenFaceMeshes = isMaomaoModel ? [] : collectFrierenFaceMeshes(vrm);
       currentVrm = vrm;
       vrmRestHipsY = vrm.humanoid?.getNormalizedBoneNode("hips")?.position?.y ?? null;
       vrmMixer = new THREE.AnimationMixer(vrm.scene);
@@ -2861,26 +3015,42 @@ async function loadExternalModel(url, displayName) {
           if (vrmaActiveKey === "sitdown" && vrmaClips.has("sittingidle")) {
             playVrmaClip("sittingidle", { loop: true, fade: 0.35 });
           } else if (vrmaActiveKey === "gettingup") {
-            // Finished getting out of bed -> stand cleanly, restore lighting, and do a drowsy yawn!
+            // Finished getting up -> stay standing on the SIDE of the bed and stretch!
+            frierenBedGroup.visible = true;
+            isStretchingByBed = true;
+            restoreDefaultLighting();
+            avatarRoot.rotation.set(0, 0, 0);
+            avatarRoot.position.set(BED_SIDE_X, 0, BED_SIDE_Z);
+            drowsyAfterWakeTimer = 8.0;
+            const greetEn = getTimeOfDayGreeting(activePersona);
+            const greetJp = activePersona === "maomao"
+              ? "まだ眠いわね。リンド、お茶はあるかしら。"
+              : "おはよう、リンド。あと5分だけ寝かせて。";
+            setBubble(greetEn, "sleepy", false);
+            playChime("happy", true);
+            if (voiceEnabled && !focusPaused) speakSubtitled(greetEn, greetJp, "sleepy");
+            queueMorningTodoFollowUp();
+            if (vrmaClips.has("stretch")) {
+              playVrmaClip("stretch", { loop: false, fade: 0.3 });
+            } else if (vrmaClips.has("yawn")) {
+              playVrmaClip("yawn", { loop: false, fade: 0.3 });
+            } else {
+              isStretchingByBed = false;
+              frierenBedGroup.visible = false;
+              avatarRoot.position.set(0, 0, 0);
+              camera.position.set(0, vrmHeight * 0.76, 1.72);
+              camera.lookAt(0, vrmHeight * 0.71, 0);
+              stopVrmaToIdle(0.35);
+            }
+          } else if (isStretchingByBed && (vrmaActiveKey === "stretch" || vrmaActiveKey === "yawn")) {
+            isStretchingByBed = false;
             frierenBedGroup.visible = false;
             restoreDefaultLighting();
             avatarRoot.rotation.set(0, 0, 0);
             avatarRoot.position.set(0, 0, 0);
             camera.position.set(0, vrmHeight * 0.76, 1.72);
             camera.lookAt(0, vrmHeight * 0.71, 0);
-            drowsyAfterWakeTimer = 8.0;
-            const greetEn = getTimeOfDayGreeting(activePersona);
-            const greetJp = activePersona === "maomao"
-              ? "ふあぁ…まだ眠いわね。リンド、お茶はあるかしら。"
-              : "ふぁ…おはよう、リンド。あと5分だけ寝かせて…";
-            setBubble(greetEn, "sleepy", false);
-            playChime("happy", true);
-            if (voiceEnabled && !focusPaused) speakSubtitled(greetEn, greetJp, "sleepy");
-            if (vrmaClips.has("yawn")) {
-              playVrmaClip("yawn", { loop: false, fade: 0.3 });
-            } else {
-              stopVrmaToIdle(0.35);
-            }
+            stopVrmaToIdle(0.35);
           } else {
             stopVrmaToIdle(0.32);
           }
@@ -2892,9 +3062,9 @@ async function loadExternalModel(url, displayName) {
       frameLoadedObject(vrm.scene, 1.65);
       modelBadge.textContent = displayName.replace(/\.(vrm|glb|gltf)$/i, "");
       if (activePersona === "maomao") {
-        setBubble("...Oh. Another specimen? Need a tonic or a mystery solved?", "neutral");
+        setBubble("Another specimen? Need a tonic or a mystery solved?", "neutral");
       } else {
-        setBubble("...Oh, you're awake. Need a quiet spell or just some company?", "neutral");
+        setBubble("You're awake. Need a quiet spell or just some company?", "neutral");
       }
       triggerAction("nod", 1.8);
     } else {
@@ -2917,6 +3087,11 @@ function setBubble(text, mood = "neutral", thinking = false) {
   activeMood = mood || "neutral";
   moodTag.textContent = activeMood;
   speechBubble.classList.toggle("thinking", Boolean(thinking));
+  if (!thinking && text) {
+    const readMs = Math.max(2800, Math.min(7500, String(text).length * 55));
+    dialogueHoldUntil = performance.now() + readMs;
+    recordCompanionLine(text);
+  }
   if (builtinAvatar) builtinAvatar.setMood(activeMood);
   if (jarvisCore) {
     jarvisCore.setMood(activeMood);
@@ -3283,8 +3458,17 @@ function updateVrm(dt, elapsed) {
     }
   }
 
-  const targetGazeX = pointerIdleSec > 2.2 ? eyeWanderX : lookTarget.x + eyeWanderX;
-  const targetGazeY = pointerIdleSec > 2.2 ? eyeWanderY : lookTarget.y + eyeWanderY;
+  const isThinkingNow = activeMood === "thinking" || btnSend.disabled;
+  const targetGazeX = isThinkingNow
+    ? 0.34 + eyeWanderX * 0.35
+    : pointerIdleSec > 2.2
+      ? eyeWanderX
+      : lookTarget.x + eyeWanderX;
+  const targetGazeY = isThinkingNow
+    ? 0.24 + eyeWanderY * 0.35
+    : pointerIdleSec > 2.2
+      ? eyeWanderY
+      : lookTarget.y + eyeWanderY;
   // Eyes dart quickly (~16 lambda), head follows smoothly behind (persona-tuned lag!)
   smoothEyeX = damp(smoothEyeX, THREE.MathUtils.clamp(targetGazeX, -1, 1), 16, dt);
   smoothEyeY = damp(smoothEyeY, THREE.MathUtils.clamp(targetGazeY, -1, 1), 14, dt);
@@ -3325,48 +3509,54 @@ function updateVrm(dt, elapsed) {
   const extraTargets = {};
 
   if (em) {
-    // Human-like multi-stage drowsy get-up-from-bed animation (sit up -> rub eye -> yawn & stretch -> sleepy greeting!)
+    // Human-like multi-stage wake-up: sit up -> step to SIDE of bed -> stand on floor & stretch -> greeting!
     if (isWakingUp) {
       wakeUpElapsed += dt;
       const t = wakeUpElapsed;
-      const p1 = smoothstep01(t / 1.35); // Sit up in bed
-      const p2 = smoothstep01((t - 1.25) / 0.85); // Yawn & stretch up
-      const p2Release = smoothstep01((t - 2.35) / 0.85); // Relax arms down
-      const yawn = Math.sin(smoothstep01((t - 1.3) / 1.25) * Math.PI); // Smooth bell curve yawn!
-      const p3 = smoothstep01((t - 2.95) / 1.25); // Stand/settle cleanly out of bed
+      const p1 = smoothstep01(t / 1.1); // Sit up in bed
+      const pStep = smoothstep01((t - 1.0) / 1.2); // Swing legs & stand cleanly on right SIDE floor of bed
+      const p2 = smoothstep01((t - 2.1) / 0.85); // Yawn & stretch arms overhead beside the bed
+      const p2Release = smoothstep01((t - 3.6) / 0.8); // Relax arms down
+      const yawn = Math.sin(smoothstep01((t - 2.15) / 1.35) * Math.PI); // Smooth bell curve yawn!
+      const p3 = smoothstep01((t - 4.35) / 1.05); // Smoothly return to normal desktop view
 
-      // Rotate avatarRoot in world space around +X so BOTH VRM 1.0 (Frieren) AND VRM 0.x (Maomao) sit UP cleanly!
+      // Rotate avatarRoot upright as she sits up, then step onto the floor (y=0) beside the bed (x=BED_SIDE_X)!
       avatarRoot.rotation.x = THREE.MathUtils.lerp(-Math.PI * 0.485, 0, p1);
-      avatarRoot.position.y = THREE.MathUtils.lerp(0.56, 0.36, p1) * (1 - p3);
-      avatarRoot.position.z = THREE.MathUtils.lerp(0.78, 0.42, p1) * (1 - p3);
-      avatarRoot.position.x = 0;
+      const sitY = THREE.MathUtils.lerp(0.56, 0.34, p1);
+      const sitZ = THREE.MathUtils.lerp(0.78, 0.28, p1);
+      avatarRoot.position.x = THREE.MathUtils.lerp(0, BED_SIDE_X, pStep) * (1 - p3);
+      avatarRoot.position.y = THREE.MathUtils.lerp(sitY, 0, pStep);
+      avatarRoot.position.z = THREE.MathUtils.lerp(sitZ, BED_SIDE_Z, pStep) * (1 - p3);
 
-      // Quilt gently slides down as she pushes up out of bed
+      // Quilt gently slides down as she gets out of bed
       if (sleepBlanketMesh) {
-        sleepBlanketMesh.position.z = THREE.MathUtils.lerp(-0.04, 0.28, p1);
-        sleepBlanketMesh.scale.y = THREE.MathUtils.lerp(1.02, 0.72, p3);
+        sleepBlanketMesh.position.z = THREE.MathUtils.lerp(-0.04, 0.3, p1);
+        sleepBlanketMesh.scale.y = THREE.MathUtils.lerp(1.02, 0.72, pStep);
       }
       if (sleepCuffMesh) {
-        sleepCuffMesh.position.z = THREE.MathUtils.lerp(-0.14, 0.18, p1);
-        sleepCuffMesh.scale.y = THREE.MathUtils.lerp(1.035, 0.72, p3);
+        sleepCuffMesh.position.z = THREE.MathUtils.lerp(-0.14, 0.2, p1);
+        sleepCuffMesh.scale.y = THREE.MathUtils.lerp(1.035, 0.72, pStep);
       }
 
-      // Smoothly glide camera from overhead bed angle -> portrait view watching her yawn & wake up!
+      // Smoothly frame the bed + companion standing on the right side stretching!
       const bc = getBedCameraTransform();
       const camMix = smoothstep01(t / 2.2);
       const standMix = p3;
-      const midX = THREE.MathUtils.lerp(bc.x, 0.36, camMix);
-      const midY = THREE.MathUtils.lerp(bc.y, vrmHeight * 0.76, camMix);
-      const midZ = THREE.MathUtils.lerp(bc.z, 1.85, camMix);
+      const sideCamX = 0.68;
+      const sideCamY = 1.08;
+      const sideCamZ = 3.25;
+      const midX = THREE.MathUtils.lerp(bc.x, sideCamX, camMix);
+      const midY = THREE.MathUtils.lerp(bc.y, sideCamY, camMix);
+      const midZ = THREE.MathUtils.lerp(bc.z, sideCamZ, camMix);
       camera.position.set(
         THREE.MathUtils.lerp(midX, 0, standMix),
         THREE.MathUtils.lerp(midY, vrmHeight * 0.76, standMix),
         THREE.MathUtils.lerp(midZ, 1.72, standMix)
       );
       camera.lookAt(
-        THREE.MathUtils.lerp(-0.04, 0, camMix),
-        THREE.MathUtils.lerp(0.56, vrmHeight * 0.71, camMix),
-        THREE.MathUtils.lerp(-0.44, 0, camMix)
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(-0.04, 0.62, camMix), 0, standMix),
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.92, camMix), vrmHeight * 0.71, standMix),
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(-0.44, -0.05, camMix), 0, standMix)
       );
 
       // Softly warm bedroom lighting back up to daytime as she wakes!
@@ -3374,19 +3564,26 @@ function updateVrm(dt, elapsed) {
       keyLight.intensity = THREE.MathUtils.lerp(0.62, 0.72, p3);
 
       // Drowsy eyes fluttering awake -> squint during yawn -> heavy-lidded soft blink
-      let blinkTarget = 0.88 * (1 - p1) + 0.55 * p1 * (1 - p3) + 0.25 * p3;
-      if (yawn > 0.15) blinkTarget = Math.max(blinkTarget, yawn * 0.96);
-      if (t > 2.6 && t < 2.82) blinkTarget = 0.95; // groggy wake blink #1
-      if (t > 2.98 && t < 3.16) blinkTarget = 0.9; // groggy wake blink #2
-      em.setValue("blink", blinkTarget);
-      em.setValue("blinkLeft", blinkTarget);
-      em.setValue("blinkRight", blinkTarget);
+      let blinkTarget = 0.88 * (1 - p1) + 0.45 * p1 * (1 - p3) + 0.2 * p3;
+      if (yawn > 0.15) blinkTarget = Math.max(blinkTarget, yawn * 0.94);
+      if (t > 3.8 && t < 4.0) blinkTarget = 0.95;
+      if (t > 4.15 && t < 4.32) blinkTarget = 0.9;
+      // Never combine `blink` with `blinkLeft`/`blinkRight` (double-closes eyelids on VRoid models!)
+      if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
+        em.setValue("blink", 0);
+        em.setValue("blinkLeft", blinkTarget);
+        em.setValue("blinkRight", blinkTarget);
+      } else {
+        em.setValue("blink", blinkTarget);
+        em.setValue("blinkLeft", blinkTarget);
+        em.setValue("blinkRight", blinkTarget);
+      }
       em.setValue("relaxed", damp(em.getValue("relaxed") || 0, 0.78, 6, dt));
-      em.setValue("happy", damp(em.getValue("happy") || 0, t > 2.7 ? 0.35 : 0.05, 5, dt));
-      em.setValue("oh", yawn * 0.85);
-      em.setValue("aa", yawn * 0.52);
-      em.setValue("ou", yawn * 0.38);
-      applyExtraMorphs({ Fcl_BRW_Sorrow: 0.45 + yawn * 0.35, Fcl_MTH_Up: t > 2.7 ? 0.38 : 0.1 }, dt);
+      em.setValue("happy", damp(em.getValue("happy") || 0, t > 3.4 ? 0.35 : 0.05, 5, dt));
+      em.setValue("oh", yawn * 0.72);
+      em.setValue("aa", yawn * 0.4);
+      em.setValue("ou", yawn * 0.28);
+      applyExtraMorphs({ Fcl_BRW_Sorrow: 0.45 + yawn * 0.35, Fcl_MTH_Up: t > 3.4 ? 0.38 : 0.1 }, dt);
 
       if (hum && !(vrmMixer && vrmaActiveKey === "layingsleep")) {
         const headNode = hum.getNormalizedBoneNode("head");
@@ -3399,21 +3596,20 @@ function updateVrm(dt, elapsed) {
         const rUpperLeg = hum.getNormalizedBoneNode("rightUpperLeg");
         const lLowerLeg = hum.getNormalizedBoneNode("leftLowerLeg");
         const rLowerLeg = hum.getNormalizedBoneNode("rightLowerLeg");
-        // Sitting bend during bed rise -> straightening out
+        // Sitting bend while on bed edge -> straight standing legs beside bed!
         const sgn = currentVrm.meta?.metaVersion === "0" ? -1 : 1;
-        const sitBend = p1 * (1 - p3);
-        if (lUpperLeg) lUpperLeg.rotation.x = damp(lUpperLeg.rotation.x, sgn * (-0.16 * (1 - p1) - 1.15 * sitBend), 6, dt);
-        if (rUpperLeg) rUpperLeg.rotation.x = damp(rUpperLeg.rotation.x, sgn * (-0.1 * (1 - p1) - 1.15 * sitBend), 6, dt);
+        const sitBend = p1 * (1 - pStep);
+        if (lUpperLeg) lUpperLeg.rotation.x = damp(lUpperLeg.rotation.x, sgn * (-0.16 * (1 - p1) - 1.1 * sitBend), 6, dt);
+        if (rUpperLeg) rUpperLeg.rotation.x = damp(rUpperLeg.rotation.x, sgn * (-0.1 * (1 - p1) - 1.1 * sitBend), 6, dt);
         if (lLowerLeg) lLowerLeg.rotation.x = damp(lLowerLeg.rotation.x, sgn * (0.28 * (1 - p1) + 0.5 * sitBend), 6, dt);
         if (rLowerLeg) rLowerLeg.rotation.x = damp(rLowerLeg.rotation.x, sgn * (0.18 * (1 - p1) + 0.5 * sitBend), 6, dt);
 
-        // Stretch BOTH arms overhead during the yawn, with right hand briefly rubbing eye first!
-        const rubEnv = smoothstep01(t / 0.65) * smoothstep01((1.35 - t) / 0.45);
+        // Full standing stretch reaching arms HIGH overhead beside the bed!
         const stretchEnv = p2 * (1 - p2Release);
-        const ruaZTarget = sgn * (1.28 - rubEnv * 0.72 - stretchEnv * 0.92);
-        const luaZTarget = sgn * (-1.28 + stretchEnv * 0.92);
-        const rlaZTarget = sgn * (-1.48 * rubEnv - 0.18 * stretchEnv);
-        const llaZTarget = sgn * (0.18 * stretchEnv);
+        const ruaZTarget = sgn * (1.26 - stretchEnv * 2.18);
+        const luaZTarget = sgn * (-1.26 + stretchEnv * 2.18);
+        const rlaZTarget = sgn * (-0.08 * stretchEnv);
+        const llaZTarget = sgn * (0.08 * stretchEnv);
         if (lua) {
           lua.rotation.order = "YXZ";
           lua.rotation.z = damp(lua.rotation.z, luaZTarget, 6, dt);
@@ -3421,34 +3617,35 @@ function updateVrm(dt, elapsed) {
         if (rua) {
           rua.rotation.order = "YXZ";
           rua.rotation.z = damp(rua.rotation.z, ruaZTarget, 6, dt);
-          rua.rotation.y = damp(rua.rotation.y, rubEnv * 0.5, 6, dt);
+          rua.rotation.y = damp(rua.rotation.y, 0, 6, dt);
         }
         if (lla) {
           lla.rotation.order = "ZXY";
           lla.rotation.z = damp(lla.rotation.z, llaZTarget, 6, dt);
-          lla.rotation.y = damp(lla.rotation.y, -0.2, 6, dt);
+          lla.rotation.y = damp(lla.rotation.y, -0.15, 6, dt);
         }
         if (rla) {
           rla.rotation.order = "ZXY";
           rla.rotation.z = damp(rla.rotation.z, rlaZTarget, 6, dt);
-          rla.rotation.y = damp(rla.rotation.y, 0.2 + rubEnv * 0.6, 6, dt);
+          rla.rotation.y = damp(rla.rotation.y, 0.15, 6, dt);
         }
-        if (chest) chest.rotation.x = damp(chest.rotation.x, sgn * (-stretchEnv * 0.18 + rubEnv * 0.08), 5, dt);
+        if (chest) chest.rotation.x = damp(chest.rotation.x, sgn * (-stretchEnv * 0.2), 5, dt);
         if (headNode) {
-          headNode.rotation.x = damp(headNode.rotation.x, sgn * (-yawn * 0.2 + Math.sin(t * 2.2) * 0.06), 5, dt);
-          headNode.rotation.y = damp(headNode.rotation.y, Math.sin(t * 1.4) * 0.12, 5, dt);
-          headNode.rotation.z = damp(headNode.rotation.z, sgn * (Math.sin(t * 1.8) * 0.09), 5, dt);
+          headNode.rotation.x = damp(headNode.rotation.x, sgn * (-yawn * 0.18 + Math.sin(t * 2.0) * 0.05), 5, dt);
+          headNode.rotation.y = damp(headNode.rotation.y, Math.sin(t * 1.4) * 0.1, 5, dt);
+          headNode.rotation.z = damp(headNode.rotation.z, sgn * (Math.sin(t * 1.6) * 0.08), 5, dt);
         }
       }
 
-      // Speak time-of-day greeting right as she finishes yawning (still drowsy!)
-      if (!wakeUpGreeted && t >= 2.55) {
+      // Speak time-of-day greeting while stretching beside the bed!
+      if (!wakeUpGreeted && t >= 2.8) {
         wakeUpGreeted = true;
         playChime("happy", true);
         const line = getTimeOfDayGreeting(activePersona);
         setBubble(line, "sleepy", false);
         showFrierenReaction("^_^", 2.8, activePersona === "maomao" ? "#2e6b54" : "#2d7d72");
         if (voiceEnabled) speakSubtitled(line, getTimeOfDayGreetingJp(activePersona), "sleepy");
+        queueMorningTodoFollowUp();
       }
 
       if (t >= WAKE_UP_DURATION) {
@@ -3585,19 +3782,18 @@ function updateVrm(dt, elapsed) {
       stepVrmStable(currentVrm, dt);
       return;
     }
-    if (vrmMixer && vrmaActiveKey === "gettingup" && frierenBedGroup.visible) {
-      // Keep her grounded on top of the mattress while Mixamo gettingup.fbx plays out!
+    if (vrmMixer && (vrmaActiveKey === "gettingup" || (isStretchingByBed && (vrmaActiveKey === "stretch" || vrmaActiveKey === "yawn"))) && frierenBedGroup.visible) {
+      // Stand firmly on the floor rug on the right SIDE of the bed (NOT on top of the mattress!)
       avatarRoot.rotation.x = damp(avatarRoot.rotation.x, 0, 8, dt);
-      avatarRoot.position.x = damp(avatarRoot.position.x, 0, 6, dt);
-      avatarRoot.position.y = damp(avatarRoot.position.y, 0.44, 6, dt);
-      avatarRoot.position.z = damp(avatarRoot.position.z, -0.12, 6, dt);
+      avatarRoot.position.x = damp(avatarRoot.position.x, BED_SIDE_X, 6, dt);
+      avatarRoot.position.y = damp(avatarRoot.position.y, 0, 6, dt);
+      avatarRoot.position.z = damp(avatarRoot.position.z, BED_SIDE_Z, 6, dt);
       currentVrm.scene.position.set(0, 0, 0);
       currentVrm.scene.rotation.set(0, currentVrm.meta?.metaVersion === "0" ? Math.PI : 0, 0);
-      const bc = getBedCameraTransform();
-      camera.position.x = damp(camera.position.x, bc.x * 1.15, 2.5, dt);
-      camera.position.y = damp(camera.position.y, bc.y * 0.92, 2.5, dt);
-      camera.position.z = damp(camera.position.z, bc.z + 1.15, 2.5, dt);
-      camera.lookAt(0, 0.92, -0.1);
+      camera.position.x = damp(camera.position.x, 0.68, 2.5, dt);
+      camera.position.y = damp(camera.position.y, 1.08, 2.5, dt);
+      camera.position.z = damp(camera.position.z, 3.25, 2.5, dt);
+      camera.lookAt(0.62, 0.92, -0.05);
     } else {
       avatarRoot.rotation.x = damp(avatarRoot.rotation.x, 0, 6, dt);
       avatarRoot.position.x = damp(avatarRoot.position.x, 0, 6, dt);
@@ -3680,13 +3876,19 @@ function updateVrm(dt, elapsed) {
       extraTargets.Fcl_MTH_Large = 0.7;
       extraTargets.Fcl_MTH_Up = 0.7;
     } else if (activeMood === "pout" || (actionTimer > 0 && activeAction === "pout")) {
-      targets.angry = 0.9;
-      targets.sad = 0.35;
-      extraTargets.Fcl_BRW_Angry = 1.0;
-      extraTargets.Fcl_MTH_Small = 0.9;
-      extraTargets.Fcl_MTH_Down = 0.75;
-      extraTargets.Fcl_MTH_Angry = 0.75;
-      extraOu = 0.54; // puffed anime pout lips!
+      if (isMaomaoModelLoaded) {
+        targets.angry = 0.75;
+        targets.sad = 0;
+        extraOu = 0;
+      } else {
+        targets.angry = 0.9;
+        targets.sad = 0.35;
+        extraTargets.Fcl_BRW_Angry = 1.0;
+        extraTargets.Fcl_MTH_Small = 0.9;
+        extraTargets.Fcl_MTH_Down = 0.75;
+        extraTargets.Fcl_MTH_Angry = 0.75;
+        extraOu = 0.54; // puffed anime pout lips!
+      }
     } else if (activeMood === "smug") {
       targets.relaxed = 0.95;
       targets.happy = 0.35;
@@ -3736,9 +3938,16 @@ function updateVrm(dt, elapsed) {
       em.setValue("Surprised", damp(curS, targets.surprised, 12, dt));
     }
     const baseBlink = Math.max(extraBlinkMin, blinkVal, drowsyAfterWakeTimer > 0 ? 0.34 : 0);
-    em.setValue("blink", baseBlink);
-    em.setValue("blinkRight", Math.max(baseBlink, winkVal, kissWink));
-    em.setValue("blinkLeft", baseBlink);
+    // Avoid combining `blink` with `blinkLeft`/`blinkRight` (double-closes eyelids on both VRM 0.x & 1.0!)
+    if (em.expressionMap?.blinkLeft && em.expressionMap?.blinkRight) {
+      em.setValue("blink", 0);
+      em.setValue("blinkRight", Math.max(baseBlink, winkVal, kissWink));
+      em.setValue("blinkLeft", baseBlink);
+    } else {
+      em.setValue("blink", baseBlink);
+      em.setValue("blinkRight", Math.max(baseBlink, winkVal, kissWink));
+      em.setValue("blinkLeft", baseBlink);
+    }
 
     // Smooth real-time audio amplitude lip-sync (falls back to char timing when muted)
     const vowels = { aa: 0, ih: 0, ou: extraOu, ee: 0, oh: 0 };
@@ -4555,7 +4764,7 @@ btnSwap.addEventListener("click", async () => {
     applyPersonaTheme("maomao");
     await loadExternalModel(cachedMaomaoModel.fileUrl, cachedMaomaoModel.name);
     if (isSleepMode) enterSleepMode(false);
-    else if (voiceEnabled) speakSubtitled("...Oh, need an apothecary?", "…ふうん、薬屋に御用かしら？", "neutral");
+    else if (voiceEnabled) speakSubtitled("Need an apothecary?", "薬屋に御用かしら？", "neutral");
   } else {
     stopSpeaking();
     applyPersonaTheme("frieren");
@@ -4574,6 +4783,12 @@ btnSwap.addEventListener("click", async () => {
   }
   if (wakeEnabled) conversationActive = true;
   updateMicUI();
+  // Re-react immediately with the new companion's thoughts, mood & actions if music is playing
+  lastTrackName = "";
+  currentSongAnalysis = null;
+  pausedTrackKey = "";
+  firedThoughtIdx = -1;
+  setTimeout(() => { pollSpotifyNowPlaying(); }, 450);
 });
 
 btnVoice.addEventListener("click", async () => {
@@ -4664,14 +4879,25 @@ window.frierenAPI.onPersonaChange(async (persona, opts) => {
   }
   if (wakeEnabled) conversationActive = true;
   updateMicUI();
+  // Re-react immediately with the new companion's thoughts, mood & actions if music is playing
+  lastTrackName = "";
+  currentSongAnalysis = null;
+  pausedTrackKey = "";
+  firedThoughtIdx = -1;
+  setTimeout(() => { pollSpotifyNowPlaying(); }, 450);
 });
 window.frierenAPI.onTimerDone((alertText) => {
   playChime("timer");
-  setBubble(alertText, "surprised", false);
-  triggerAction("bounce", 2.8);
-  if (jarvisCore) jarvisCore.showReaction("!", 3.2, "#ff6b3d");
-  else showFrierenReaction("!", 3.2, "#d96b38");
-  if (voiceEnabled) speakReply(alertText);
+  enqueueCompanionDialogue({
+    tag: "timer",
+    text: alertText,
+    jp: activePersona === "maomao" ? "時間よ。タイマーが鳴ってるわ。" : undefined,
+    mood: "surprised",
+    action: "bounce",
+    actionDur: 2.8,
+    badge: { sym: "!", dur: 3.2, color: jarvisCore ? "#ff6b3d" : "#d96b38" },
+    speak: true,
+  });
 });
 window.frierenAPI.onHotkeyTalk(() => {
   // Instant barge-in: cut off current TTS & wake from sleep mode immediately before opening mic
@@ -4745,8 +4971,8 @@ stage.addEventListener("pointermove", (e) => {
               showFrierenReaction("///", 2.8, "#d97a96");
               if (voiceEnabled) speakSubtitled(patLine, patJp, "shy");
             } else {
-              const patLine = "...Mmn. Okay, that's actually kind of nice.";
-              const patJp = "…ん。まあ、ちょっと気持ちいいかも。";
+              const patLine = "Okay, that's actually kind of nice.";
+              const patJp = "まあ、ちょっと気持ちいいかも。";
               setBubble(patLine, "love", false);
               triggerAction("bounce", 2.2);
               showFrierenReaction("♥", 2.8, "#d95c88");
@@ -4782,7 +5008,7 @@ stage.addEventListener("click", (e) => {
         ["At your service, sir.", "smug", "atoms", "¬‿¬"],
         ["That does tickle the lattice a bit.", "shy", "shake", "///"],
       ];
-      const [txt, mood, act, sym] = pickRandom(lines);
+      const [txt, mood, act, sym] = pickFreshItem(lines, (x) => x[0]);
       playChime(mood, true);
       setBubble(txt, mood, false);
       triggerAction(act, 1.8);
@@ -4790,11 +5016,11 @@ stage.addEventListener("click", (e) => {
       if (voiceEnabled) speakReply(txt, undefined, mood);
     } else if (activePersona === "maomao") {
       const lines = [
-        ["...Yes? Find a rare poison?", "…何？珍しい毒でも見つけた？", "neutral", "tilt", "?"],
+        ["Yes? Find a rare poison?", "何？珍しい毒でも見つけた？", "neutral", "tilt", "?"],
         ["Careful — I've got needles in my sleeve.", "気をつけなさい。袖に針が入ってるわよ。", "smug", "armscrossed", "¬‿¬"],
         ["Don't poke the apothecary. Unless you brought snacks.", "薬屋をつつかないで。お菓子があるなら別だけど。", "pout", "shrug", ">_<"],
       ];
-      const [txt, jp, mood, act, sym] = pickRandom(lines);
+      const [txt, jp, mood, act, sym] = pickFreshItem(lines, (x) => x[0]);
       playChime(act === "tilt" ? "thinking" : mood, true);
       setBubble(txt, mood, false);
       triggerAction(act, 2.4);
@@ -4802,11 +5028,11 @@ stage.addEventListener("click", (e) => {
       if (voiceEnabled) speakSubtitled(txt, jp, mood);
     } else {
       const lines = [
-        ["...Yes? Need a spell?", "…ん？魔法が必要？", "neutral", "tilt", "?"],
+        ["Yes? Need a spell?", "魔法が必要？", "neutral", "tilt", "?"],
         ["Hey, don't poke me.", "ちょっと、つつかないでよ。", "pout", "pout", ">_<"],
-        ["Mmm, I'm awake. Barely.", "うーん、起きてるよ。たぶん。", "sleepy", "wave", "zZz"],
+        ["I'm awake. Barely.", "起きてるよ。たぶん。", "sleepy", "wave", "zZz"],
       ];
-      const [txt, jp, mood, act, sym] = pickRandom(lines);
+      const [txt, jp, mood, act, sym] = pickFreshItem(lines, (x) => x[0]);
       playChime(act === "tilt" ? "thinking" : mood, true);
       setBubble(txt, mood, false);
       triggerAction(act, 1.9);
@@ -4829,7 +5055,7 @@ stage.addEventListener("dblclick", (e) => {
     if (voiceEnabled) speakReply(line, undefined, "excited");
   } else if (activePersona === "maomao") {
     playChime("excited", true);
-    const line = "Ooh! Did you find a toxic mushroom? Show me!";
+    const line = "Did you find a toxic mushroom? Show me.";
     const jp = "えっ、毒キノコでも見つけたの？見せて！";
     setBubble(line, "excited", false);
     triggerAction("cheer", 2.8);
@@ -4982,12 +5208,12 @@ async function executeSlashCommand(cmdName) {
   const isJarvis = activePersona === "jarvis";
   if (c === "kiss") {
     playChime("kiss", true);
-    const line = isJarvis ? "Consider that a flying kiss, sir." : "...Muah. Don't get used to it.";
+    const line = isJarvis ? "Consider that a flying kiss, sir." : "Don't get used to it.";
     setBubble(line, "love", false);
     triggerAction("kiss", 2.4);
     if (jarvisCore) jarvisCore.showReaction("♥", 2.8, "#ff4f9a");
     else showFrierenReaction("♥", 2.8, "#d95c88");
-    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ん、投げキッス。調子に乗らないでね。" : "…ちゅ。あんまり慣れないでね。", "love");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "投げキッスよ。調子に乗らないでね。" : "あんまり慣れないでね。", "love");
     return true;
   }
   if (c === "wink") {
@@ -5002,12 +5228,12 @@ async function executeSlashCommand(cmdName) {
   }
   if (c === "smirk") {
     playChime("smirk", true);
-    const line = isJarvis ? "Naturally, sir. Flawless execution." : "...Heh. Easy.";
+    const line = isJarvis ? "Naturally, sir. Flawless execution." : "Easy.";
     setBubble(line, "smug", false);
     triggerAction("smirk", 2.4);
     if (jarvisCore) jarvisCore.showReaction("¬‿¬", 2.4, "#ffb84d");
     else showFrierenReaction("¬‿¬", 2.4, "#2d7d72");
-    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ふふん、造作もないわ。" : "…ふふっ、簡単だったね。", "smug");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "造作もないわ。" : "簡単だったね。", "smug");
     return true;
   }
   if (c === "smile") {
@@ -5034,10 +5260,10 @@ async function executeSlashCommand(cmdName) {
   }
   if (c === "pout") {
     playChime("pout", true);
-    const line = isJarvis ? "I am not sulking, sir." : "...Hmph.";
+    const line = isJarvis ? "I am not sulking, sir." : "I'm not sulking.";
     setBubble(line, "pout", false);
     triggerAction("pout", 2.6);
-    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ふん、別に怒ってないわ。" : "…むう。", "pout");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "別に怒ってないわ。" : "別に怒ってないよ。", "pout");
     return true;
   }
   if (c === "dance") {
@@ -5082,10 +5308,10 @@ async function executeSlashCommand(cmdName) {
   }
   if (c === "rainbow") {
     playChime("rainbow", true);
-    const line = isJarvis ? "Full spectrum engaged, sir." : "...Ooh, shiny.";
+    const line = isJarvis ? "Full spectrum engaged, sir." : "Shiny.";
     setBubble(line, "excited", false);
     triggerAction("rainbow", 3.5);
-    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…毒々しくて綺麗ね。" : "…わあ、きらきら。", "excited");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "毒々しくて綺麗ね。" : "きらきらしてるね。", "excited");
     return true;
   }
   if (c === "spin") {
@@ -5098,10 +5324,10 @@ async function executeSlashCommand(cmdName) {
   }
   if (c === "wave") {
     playChime("happy", true);
-    const line = isJarvis ? "Hello there, sir." : "...Oh, hey.";
+    const line = isJarvis ? "Hello there, sir." : "Hey.";
     setBubble(line, "happy", false);
     triggerAction("wave", 2.2);
-    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "…ああ、どうも。" : "…あ、やっほー。", "happy");
+    if (voiceEnabled) speakSubtitled(line, activePersona === "maomao" ? "ああ、どうも。" : "やっほー。", "happy");
     return true;
   }
   if (c === "peace") {
@@ -5181,11 +5407,11 @@ async function executeSlashCommand(cmdName) {
     jazz: ["...Smooth jazz vibe.", "いい雰囲気だね。", "vibing", 6.0],
     typing: ["...Getting work done.", "ちょっと作業中。", "neutral", 5.5],
     victory: ["...Easy win.", "楽勝だったね。", "proud", 4.0],
-    getup: ["...Okay, getting up...", "うぅ…起きるよ…", "sleepy", 4.5],
-    waking: ["...Five more minutes...", "あと5分だけ…", "sleepy", 4.5],
-    yawn: ["...*yawn*... So sleepy.", "ふぁあ…眠いなあ。", "sleepy", 4.5],
-    drowsy: ["...I still wanna sleep...", "まだ眠たいんだけど…", "sleepy", 6.0],
-    nap: ["...Just resting my eyes.", "ちょっと目を閉じてるだけ。", "sleepy", 5.0],
+    getup: ["Okay, getting up.", "起きるよ。", "sleepy", 4.5],
+    waking: ["Five more minutes.", "あと5分だけ。", "sleepy", 4.5],
+    yawn: ["So sleepy.", "眠いなあ。", "sleepy", 4.5],
+    drowsy: ["I still want to sleep.", "まだ眠たいんだけど。", "sleepy", 6.0],
+    nap: ["Just resting my eyes.", "ちょっと目を閉じてるだけ。", "sleepy", 5.0],
   };
   if (extraSlash[c]) {
     const [enLine, jpLine, m, dur] = extraSlash[c];
@@ -5347,7 +5573,7 @@ const SONG_VIBES = {
     actions: ["hiphop", "hiphop2", "locking", "uprock", "breakdance", "fistpump", "dj_time", "shoot"],
     lines: {
       jarvis: (t) => `Heavy bars detected — ${t}. Switching to DJ hype mode, sir.`,
-      maomao: (t) => `Oh, rap — ${t}. Bold rhythm. Alright, I'm vibing.`,
+      maomao: (t) => `Rap — ${t}. Bold rhythm. Alright, I'm vibing.`,
       frieren: (t) => `...${t}. Good beat. Nodding along.`,
     },
   },
@@ -5386,7 +5612,7 @@ const SONG_VIBES = {
     actions: ["jazz", "wavedance", "sway", "bashful", "pose", "relax"],
     lines: {
       jarvis: (t) => `Smooth selection, sir — ${t}. Dimming the vibe.`,
-      maomao: (t) => `${t}... smooth. Not bad for human music.`,
+      maomao: (t) => `${t} — smooth. Not bad for human music.`,
       frieren: (t) => `...${t}. Feels warm and gentle.`,
     },
   },
@@ -5399,7 +5625,7 @@ const SONG_VIBES = {
     actions: ["sittingidle", "drink", "typing", "bored", "weightshift", "relax", "sway"],
     lines: {
       jarvis: (t) => `Optimal focus atmosphere — ${t}. Keeping things calm, sir.`,
-      maomao: (t) => `${t}... good music for sorting herbs.`,
+      maomao: (t) => `${t} — good music for sorting herbs.`,
       frieren: (t) => `...Nice and quiet. ${t} is good for reading.`,
     },
   },
@@ -5412,7 +5638,7 @@ const SONG_VIBES = {
     actions: ["sway", "sad", "relax"],
     lines: {
       jarvis: (t) => `Bittersweet choice, sir — ${t}. Here if you need company.`,
-      maomao: (t) => `Heavy lyrics in ${t}... take it easy, Lindo.`,
+      maomao: (t) => `Heavy lyrics in ${t}. Take it easy, Lindo.`,
       frieren: (t) => `...${t}. Some memories linger like old songs.`,
     },
   },
@@ -5425,14 +5651,224 @@ const SONG_VIBES = {
     actions: ["dance", "disco", "salsa", "happy", "cheer", "victory", "catwalk"],
     lines: {
       jarvis: (t) => `Catchy frequency — ${t}. Engaging upbeat groove.`,
-      maomao: (t) => `${t}... annoyingly catchy. Fine, I'll move a little.`,
+      maomao: (t) => `${t} — annoyingly catchy. Fine, I'll move a little.`,
       frieren: (t) => `...${t}. Pretty lively.`,
     },
   },
 };
 
-let currentSongAnalysis = null; // AI-analyzed { theme, mood, actions, reaction, jp, icon, color }
+let currentSongAnalysis = null; // AI-analyzed { theme, mood, actions, reaction, jp, thoughts, icon, color }
 let lastMusicAction = "";
+let wasSpotifyPlaying = false;
+let pausedTrackKey = "";
+let currentSongProgressMs = 0;
+let currentSongDurationMs = 0;
+let lastSongPollAtMs = 0;
+let firedThoughtIdx = -1;
+let lastSongThoughtAt = 0;
+let lastSongMoveAt = 0;
+let lastSongTrackLabel = "";
+
+const FALLBACK_MID_THOUGHTS = {
+  rap_hiphop: {
+    maomao: [
+      ["That cadence is sharp. Like cutting herbs cleanly.", "テンポが鋭いわね。薬草を刻むみたい。"],
+      ["Heavy bass. My tea cup's practically vibrating.", "低音が重いわね。茶碗が震えてる。"],
+      ["Not bad at all. Keep it rolling.", "悪くないわ。続けてちょうだい。"],
+    ],
+    frieren: [
+      ["...Strong rhythm. Easy to nod along to.", "…強いリズムだね。乗っちゃう。"],
+      ["...They really mean every line here.", "…言葉に勢いがあるね。"],
+      ["...That beat lingers nicely.", "…このビート、心地いいな。"],
+    ],
+    jarvis: [
+      ["Crisp production on this verse, sir.", ""],
+      ["Sub-bass levels remain admirably bold, sir.", ""],
+      ["Shall I note this track as a staple?", ""],
+    ],
+  },
+  party_dj: {
+    maomao: [
+      ["This drop could wake half the Rear Palace.", "このドロップ、後宮の半分が起きるわね。"],
+      ["Fast tempo. Good energy for staying alert.", "速いテンポね。目が覚めるわ。"],
+      ["Alright, this part really hits.", "…うん、この部分いいわね。"],
+    ],
+    frieren: [
+      ["...Lots of lights in this sound.", "…にぎやかで明るい曲だね。"],
+      ["...Even an elf can sway to this beat.", "…私でも体が動いちゃうね。"],
+      ["...Feels like a festival evening.", "…お祭りの夜みたいだね。"],
+    ],
+    jarvis: [
+      ["Tempo is climbing — engaging disco telemetry, sir.", ""],
+      ["This chorus delivers quite the kick.", ""],
+      ["Peak energy detected. Enjoying the set, sir.", ""],
+    ],
+  },
+  rock_metal: {
+    maomao: [
+      ["Guitars like firecrackers. Kinda refreshing.", "爆竹みたいなギターね。悪くない。"],
+      ["High adrenaline. Better than bitter tonics.", "血が騒ぐわね。苦い薬より効く。"],
+      ["That riff sticks in your head.", "このリフ、耳に残るわね。"],
+    ],
+    frieren: [
+      ["...Those guitars carry a lot of heart.", "…ギターに熱があるね。"],
+      ["...Reminds me of loud tavern nights.", "…賑やかな酒場の夜を思い出すよ。"],
+      ["...Good energy for finishing something tough.", "…気合が入る音だね。"],
+    ],
+    jarvis: [
+      ["Guitar distortion reading delightfully high, sir.", ""],
+      ["Solid chorus — morale sensors ticking upward.", ""],
+      ["Quite the finale building here.", ""],
+    ],
+  },
+  rnb_soul: {
+    maomao: [
+      ["Warm vocals... almost makes me soften up.", "温かい声ね…ちょっと緩んじゃう。"],
+      ["Smooth chords. Nicely brewed melody.", "滑らかな和音ね。よく煎じられてる。"],
+      ["This chorus really settles into your chest.", "このサビ、胸に染みるわね。"],
+    ],
+    frieren: [
+      ["...Soft and honest. I like this part.", "…優しくて素直な響きだね。"],
+      ["...Good song for staring out the window.", "…窓の外を眺めるのにぴったり。"],
+      ["...The melody fades so gently.", "…静かに溶けていくね。"],
+    ],
+    jarvis: [
+      ["Velvety arrangement on this section, sir.", ""],
+      ["Subtle harmony — refined choice as always.", ""],
+      ["Leaving a rather warm afterglow, wouldn't you say?", ""],
+    ],
+  },
+  chill_lofi: {
+    maomao: [
+      ["Steady and calm. Ideal for grinding powders.", "落ち着く音ね。調合が捗るわ。"],
+      ["Soft rhythm — keeps the mind sharp.", "穏やかなリズム。頭が冴えるわ。"],
+      ["Quiet tracks like this never get old.", "こういう静かな曲は飽きないわね。"],
+    ],
+    frieren: [
+      ["...Peaceful. Time moves gently here.", "…穏やかだね。時間がゆっくり進む。"],
+      ["...Good background for a quiet chapter.", "…本を読むのにちょうどいいよ。"],
+      ["...Almost sleepy in the best way.", "…心地よくて少し眠くなるね。"],
+    ],
+    jarvis: [
+      ["Focus cadence holding steady, sir.", ""],
+      ["Minimal distractions, calm ambient tone.", ""],
+      ["An easy groove to wind down with.", ""],
+    ],
+  },
+  sad_ballad: {
+    maomao: [
+      ["Quiet ache in the melody... listen closely.", "切ない旋律ね…つい聴き入っちゃう。"],
+      ["Some feelings are harder to cure than poison.", "毒より厄介な感情ってあるわよね。"],
+      ["Let it play out. No rush, Lindo.", "急がなくていいわ。最後まで聴きましょう。"],
+    ],
+    frieren: [
+      ["...Old feelings echo in songs like this.", "…こういう曲、昔の記憶が蘇るね。"],
+      ["...It hurts a little, but it's lovely.", "…少し切ないけど、きれいな歌だね。"],
+      ["...I'm right here with you.", "…ちゃんとここにいるよ。"],
+    ],
+    jarvis: [
+      ["A poignant turn in the lyrics, sir.", ""],
+      ["Heavy atmosphere — take your time with it.", ""],
+      ["Quietly lingering outro. Always here, sir.", ""],
+    ],
+  },
+  pop_dance: {
+    maomao: [
+      ["Catchy hook... fine, I'm tapping my foot.", "耳に残るサビね…足が動いちゃう。"],
+      ["Light and bright. Changes the mood fast.", "軽やかで明るいわね。気分転換になる。"],
+      ["That chorus is annoyingly well-crafted.", "悔しいけど、よくできたサビね。"],
+    ],
+    frieren: [
+      ["...Cheerful rhythm. Nice change of pace.", "…楽しいリズムだね。いい気分転換。"],
+      ["...That hook keeps coming back.", "…このメロディ、ずっと残るね。"],
+      ["...Ending on a bright note.", "…明るい余韻だね。"],
+    ],
+    jarvis: [
+      ["Infectious chorus detected, sir.", ""],
+      ["Upbeat energy holding strong.", ""],
+      ["Splendid pick to keep momentum high.", ""],
+    ],
+  },
+};
+
+function setNowPlayingAccent(hexColor) {
+  if (/^#[0-9a-f]{6}$/i.test(String(hexColor || ""))) {
+    nowPlayingEl.style.setProperty("--np-accent", hexColor);
+  } else {
+    nowPlayingEl.style.removeProperty("--np-accent");
+  }
+}
+
+function updateNowPlayingProgressBar() {
+  if (!nowPlayingFill || !currentSongDurationMs || nowPlayingEl.classList.contains("hidden")) {
+    return;
+  }
+  const extra = isSpotifyPlaying ? Math.max(0, performance.now() - lastSongPollAtMs) : 0;
+  const estMs = Math.min(currentSongDurationMs, currentSongProgressMs + extra);
+  const pct = Math.max(0, Math.min(100, (estMs / currentSongDurationMs) * 100));
+  nowPlayingFill.style.width = `${pct.toFixed(1)}%`;
+}
+
+function isCompanionBusyForMusicTalk() {
+  return (
+    isSleepMode ||
+    focusPaused ||
+    isDialogueInProgress() ||
+    btnSend.disabled ||
+    manualListening
+  );
+}
+
+function triggerSongThoughtMoment(milestoneIdx, speakOut = false) {
+  if (!isSpotifyPlaying || isSleepMode || focusPaused || btnSend.disabled || manualListening) return;
+  const trackKeySnapshot = lastTrackName;
+  const personaSnapshot = activePersona;
+  const vibeKey = currentSongVibe || "pop_dance";
+  const vibe = SONG_VIBES[vibeKey] || SONG_VIBES.pop_dance;
+  const aiThoughts = Array.isArray(currentSongAnalysis?.thoughts) ? currentSongAnalysis.thoughts : [];
+  let text = "";
+  let jp = "";
+  let mood = currentSongAnalysis?.mood || vibe.mood;
+  let action = "";
+
+  if (aiThoughts[milestoneIdx]?.en) {
+    const t = aiThoughts[milestoneIdx];
+    text = t.en;
+    jp = t.jp || "";
+    mood = t.mood || mood;
+    action = t.action || "";
+  } else {
+    const fallbackGroup = FALLBACK_MID_THOUGHTS[vibeKey] || FALLBACK_MID_THOUGHTS.pop_dance;
+    const lines = fallbackGroup[activePersona] || fallbackGroup.frieren;
+    const pair = lines[milestoneIdx % lines.length];
+    if (pair) {
+      text = pair[0];
+      jp = pair[1] || "";
+    }
+  }
+  if (!text) return;
+
+  const pool = currentSongAnalysis?.actions?.length
+    ? currentSongAnalysis.actions
+    : vibe.actions;
+  const nextMove = action || pickDistinctAction(pool);
+  const badgeIcon = currentSongAnalysis?.icon || vibe.icon;
+  const badgeColor = currentSongAnalysis?.color || (activePersona === "jarvis" ? vibe.jarvisColor : vibe.badgeColor);
+  lastSongThoughtAt = performance.now();
+  lastSongMoveAt = performance.now();
+
+  enqueueCompanionDialogue({
+    tag: "music-thought",
+    text,
+    jp,
+    mood,
+    action: nextMove,
+    actionDur: 5.2,
+    badge: { sym: badgeIcon, dur: 3.2, color: badgeColor },
+    speak: speakOut,
+    isValid: () => isSpotifyPlaying && lastTrackName === trackKeySnapshot && activePersona === personaSnapshot,
+  });
+}
 
 function classifySongVibe(np) {
   const genreStr = (np.genres || []).join(" ").toLowerCase();
@@ -5525,43 +5961,100 @@ async function pollSpotifyNowPlaying() {
     if (np && np.name) {
       const vibeKey = classifySongVibe(np);
       const vibe = SONG_VIBES[vibeKey] || SONG_VIBES.pop_dance;
+      const trackKey = `${np.name}::${np.artists || ""}`;
+      const sameTrack = trackKey === lastTrackName;
       currentSongVibe = vibeKey;
       currentSongBpm = np.tempo || null;
+      currentSongProgressMs = Number.isFinite(np.progressMs) ? Math.max(0, np.progressMs) : 0;
+      currentSongDurationMs = Number.isFinite(np.durationMs) ? Math.max(0, np.durationMs) : 0;
+      lastSongPollAtMs = performance.now();
 
       const label = np.artists ? `${np.name} — ${np.artists}` : np.name;
+      lastSongTrackLabel = label;
       const npIcon = nowPlayingEl.querySelector(".np-icon");
-      const activeTheme = currentSongAnalysis?.theme && `${np.name}::${np.artists || ""}` === lastTrackName
+      const activeTheme = currentSongAnalysis?.theme && sameTrack
         ? currentSongAnalysis.theme
         : vibe.label;
-      if (npIcon) npIcon.textContent = (currentSongAnalysis?.icon && `${np.name}::${np.artists || ""}` === lastTrackName)
-        ? currentSongAnalysis.icon
-        : vibe.icon;
-      nowPlayingText.textContent = `${label} · ${activeTheme}`;
+      if (npIcon) {
+        npIcon.textContent = !np.isPlaying
+          ? "⏸"
+          : (currentSongAnalysis?.icon && sameTrack ? currentSongAnalysis.icon : vibe.icon);
+      }
+      setNowPlayingAccent(
+        currentSongAnalysis?.color && sameTrack
+          ? currentSongAnalysis.color
+          : (activePersona === "jarvis" ? vibe.jarvisColor : vibe.badgeColor)
+      );
+      nowPlayingText.textContent = np.isPlaying
+        ? `${label} · ${activeTheme}`
+        : `${label} · Paused`;
       nowPlayingEl.classList.remove("hidden");
+      nowPlayingEl.classList.toggle("paused", !np.isPlaying);
       isSpotifyPlaying = Boolean(np.isPlaying);
+      updateNowPlayingProgressBar();
 
-      const trackKey = `${np.name}::${np.artists || ""}`;
+      // Pause transition (once per pause!)
+      if (!np.isPlaying && wasSpotifyPlaying && sameTrack && pausedTrackKey !== trackKey) {
+        pausedTrackKey = trackKey;
+        wasSpotifyPlaying = false;
+        const speakerPersona = activePersona;
+        const pauseEn = speakerPersona === "jarvis"
+          ? `Paused ${np.name}, sir. Standing by.`
+          : speakerPersona === "maomao"
+            ? `Paused ${np.name}? Quiet again — back to my herbs.`
+            : `${np.name} paused. Quiet feels nice too.`;
+        enqueueCompanionDialogue({
+          tag: "music-state",
+          text: pauseEn,
+          mood: "chill",
+          action: "relax",
+          actionDur: 2.8,
+          isValid: () => !isSpotifyPlaying && activePersona === speakerPersona && pausedTrackKey === trackKey,
+        });
+        return;
+      }
+
+      // Resume transition
+      if (np.isPlaying && !wasSpotifyPlaying && sameTrack && pausedTrackKey === trackKey) {
+        pausedTrackKey = "";
+        wasSpotifyPlaying = true;
+        const speakerPersona = activePersona;
+        const resumeMood = currentSongAnalysis?.mood || vibe.mood;
+        const resumeAction = pickDistinctAction(currentSongAnalysis?.actions || vibe.actions);
+        const resumeEn = speakerPersona === "jarvis"
+          ? `Resuming ${np.name}, sir.`
+          : speakerPersona === "maomao"
+            ? `Back on with ${np.name}. Alright, I'm listening.`
+            : `...${np.name} is back. Nice.`;
+        enqueueCompanionDialogue({
+          tag: "music-state",
+          text: resumeEn,
+          mood: resumeMood,
+          action: resumeAction,
+          actionDur: 4.5,
+          isValid: () => isSpotifyPlaying && activePersona === speakerPersona && lastTrackName === trackKey,
+        });
+        return;
+      }
+
+      wasSpotifyPlaying = Boolean(np.isPlaying);
+
       if (np.isPlaying && trackKey !== lastTrackName) {
         lastTrackName = trackKey;
+        pausedTrackKey = "";
         currentSongAnalysis = null;
+        firedThoughtIdx = -1;
+        lastSongThoughtAt = performance.now();
+        lastSongMoveAt = performance.now();
         // Stay completely silent & asleep if user is sleeping with music on!
         if (isSleepMode) return;
         const speakerPersona = activePersona;
         const isNiki = /niki|nicole zefanya/i.test(np.artists || "");
 
-        // Instant Layer 1 mood & primary action matching the song's genre/theme (never blindly overrides sad NIKI songs!)
+        // Instant Layer 1 mood & primary action matching the song's genre/theme (never interrupts an ongoing dialogue!)
         const initMood = vibe.mood;
         const initAction = pickInitialSongAction(initMood, vibe.actions);
-        activeMood = initMood;
-        moodTag.textContent = initMood;
-        if (builtinAvatar) builtinAvatar.setMood(initMood);
-        if (jarvisCore) jarvisCore.setMood(initMood);
-        triggerAction(initAction, 5.0);
-        if (speakerPersona === "jarvis" && jarvisCore) {
-          jarvisCore.showReaction(vibe.icon, 3.6, vibe.jarvisColor);
-        } else {
-          showFrierenReaction(vibe.icon, 3.6, vibe.badgeColor);
-        }
+        const badgeColor = speakerPersona === "jarvis" ? vibe.jarvisColor : vibe.badgeColor;
 
         if (isNiki) {
           const nikiLine =
@@ -5574,48 +6067,96 @@ async function pollSpotifyNowPlaying() {
             speakerPersona === "maomao"
               ? `へえ、NIKIの${np.name}ね。苦い薬よりずっといいわ、リンド。`
               : `あ、NIKIの${np.name}だね。いい選曲だよ、リンド。`;
-          setBubble(nikiLine, initMood, false);
-          if (voiceEnabled) {
-            stopSpeaking();
-            speakSubtitled(nikiLine, nikiJp, initMood);
-          }
+          enqueueCompanionDialogue({
+            tag: "music-opening",
+            text: nikiLine,
+            jp: nikiJp,
+            mood: initMood,
+            action: initAction,
+            actionDur: 5.2,
+            badge: { sym: vibe.icon, dur: 3.6, color: badgeColor },
+            speak: true,
+            isValid: () => isSpotifyPlaying && lastTrackName === trackKey && activePersona === speakerPersona,
+          });
         } else {
           const lineFn = vibe.lines[speakerPersona] || vibe.lines.frieren;
-          setBubble(lineFn(np.name), initMood, false);
-          playChime(vibeKey === "chill_lofi" || vibeKey === "sad_ballad" ? "happy" : "dance");
+          enqueueCompanionDialogue({
+            tag: "music-opening",
+            text: lineFn(np.name),
+            mood: initMood,
+            action: initAction,
+            actionDur: 5.2,
+            badge: { sym: vibe.icon, dur: 3.6, color: badgeColor },
+            chime: vibeKey === "chill_lofi" || vibeKey === "sad_ballad" ? "happy" : "dance",
+            speak: false,
+            isValid: () => isSpotifyPlaying && lastTrackName === trackKey && activePersona === speakerPersona,
+          });
         }
 
-        // Layer 2: Ask Gemini (cached permanently per song!) for the song's REAL meaning, theme & best actions
+        // Layer 2: Ask Gemini (cached permanently per song!) and queue it behind Layer 1 so she finishes speaking first!
         window.frierenAPI.analyzeSong(np).then((analysis) => {
           if (!analysis || trackKey !== lastTrackName || isSleepMode || speakerPersona !== activePersona) return;
           currentSongAnalysis = analysis;
-          if (npIcon && analysis.icon) npIcon.textContent = analysis.icon;
-          if (analysis.theme) nowPlayingText.textContent = `${label} · ${analysis.theme}`;
-          // Always let the song's actual meaning win (including sad/heartbreak NIKI songs!)
+          if (npIcon && analysis.icon && isSpotifyPlaying) npIcon.textContent = analysis.icon;
+          if (analysis.color) setNowPlayingAccent(analysis.color);
+          if (analysis.theme && isSpotifyPlaying) nowPlayingText.textContent = `${label} · ${analysis.theme}`;
+          if (!isSpotifyPlaying) return;
+
           const nextMood = analysis.mood || initMood;
-          activeMood = nextMood;
-          moodTag.textContent = nextMood;
-          if (builtinAvatar) builtinAvatar.setMood(nextMood);
-          if (jarvisCore) jarvisCore.setMood(nextMood);
-          // Make the primary action match the song's mood/meaning FIRST (e.g. sad -> "sad"!)
           const nextAct = pickInitialSongAction(nextMood, analysis.actions);
-          triggerAction(nextAct, 6.0);
-          if (speakerPersona === "jarvis" && jarvisCore) {
-            jarvisCore.showReaction(analysis.icon || vibe.icon, 4.0, analysis.color || vibe.jarvisColor);
-          } else {
-            showFrierenReaction(analysis.icon || vibe.icon, 4.0, analysis.color || vibe.badgeColor);
-          }
-          if (analysis.reaction) {
-            setBubble(analysis.reaction, nextMood, false);
-          }
+          const aiColor = analysis.color || badgeColor;
+          enqueueCompanionDialogue({
+            tag: "music-ai",
+            text: analysis.reaction || "",
+            jp: analysis.jp || "",
+            mood: nextMood,
+            action: nextAct,
+            actionDur: 6.0,
+            badge: { sym: analysis.icon || vibe.icon, dur: 4.0, color: aiColor },
+            speak: Boolean(analysis.reaction && !isNiki),
+            onShow: !analysis.reaction
+              ? () => {
+                  activeMood = nextMood;
+                  moodTag.textContent = nextMood;
+                  if (builtinAvatar) builtinAvatar.setMood(nextMood);
+                  if (jarvisCore) jarvisCore.setMood(nextMood);
+                }
+              : undefined,
+            isValid: () => isSpotifyPlaying && lastTrackName === trackKey && activePersona === speakerPersona,
+          });
         }).catch(() => {});
+        return;
+      }
+
+      // Live mid-song milestone thoughts synced to actual track progress!
+      if (np.isPlaying && sameTrack && currentSongDurationMs >= 45000) {
+        const ratio = currentSongProgressMs / currentSongDurationMs;
+        const milestones = [0.28, 0.56, 0.82];
+        let targetIdx = -1;
+        for (let i = milestones.length - 1; i >= 0; i--) {
+          if (ratio >= milestones[i]) {
+            targetIdx = i;
+            break;
+          }
+        }
+        if (targetIdx > firedThoughtIdx && (lastSongThoughtAt <= 0 || performance.now() - lastSongThoughtAt >= 12000)) {
+          firedThoughtIdx = targetIdx;
+          triggerSongThoughtMoment(targetIdx, false);
+        }
       }
     } else {
       isSpotifyPlaying = false;
+      wasSpotifyPlaying = false;
+      pausedTrackKey = "";
       currentSongVibe = null;
       currentSongAnalysis = null;
       currentSongBpm = null;
+      currentSongProgressMs = 0;
+      currentSongDurationMs = 0;
+      firedThoughtIdx = -1;
+      nowPlayingEl.classList.remove("paused");
       nowPlayingEl.classList.add("hidden");
+      if (nowPlayingFill) nowPlayingFill.style.width = "0%";
     }
   } catch {
     // Ignore polling hiccups
@@ -5626,6 +6167,61 @@ async function pollSpotifyNowPlaying() {
 let lowBatWarned = false;
 let lateNightWarned = false;
 let lastInteractionAt = performance.now();
+let lastKeystrokeAt = 0;
+let lastSessionNudgeKey = "";
+const recentCompanionLines = [];
+
+function isUserTypingActively() {
+  return performance.now() - lastKeystrokeAt < 8000;
+}
+
+function recordCompanionLine(text) {
+  const clean = String(text || "").trim().toLowerCase();
+  if (!clean) return;
+  const idx = recentCompanionLines.indexOf(clean);
+  if (idx !== -1) recentCompanionLines.splice(idx, 1);
+  recentCompanionLines.push(clean);
+  if (recentCompanionLines.length > 14) recentCompanionLines.shift();
+}
+
+function pickFreshItem(items, getText = (x) => String(x || "")) {
+  if (!Array.isArray(items) || !items.length) return undefined;
+  const unseen = items.filter((item) => !recentCompanionLines.includes(getText(item).trim().toLowerCase()));
+  const chosen = pickRandom(unseen.length ? unseen : items);
+  recordCompanionLine(getText(chosen));
+  return chosen;
+}
+
+function queueMorningTodoFollowUp() {
+  const hr = new Date().getHours();
+  if (hr < 5 || hr >= 12 || !window.frierenAPI?.getContext) return;
+  const personaSnapshot = activePersona;
+  window.frierenAPI.getContext().then((ctx) => {
+    const todos = Array.isArray(ctx?.pendingTodos) ? ctx.pendingTodos : [];
+    if (!todos.length || activePersona !== personaSnapshot) return;
+    const preview = todos.slice(0, 2).join(" and ");
+    const extra = todos.length > 2 ? ` (+${todos.length - 2} more)` : "";
+    const line = personaSnapshot === "jarvis"
+      ? `When you're ready, sir, you have ${todos.length} pending item${todos.length === 1 ? "" : "s"}: ${preview}${extra}.`
+      : personaSnapshot === "maomao"
+        ? `Just so you know, you still have ${todos.length} task${todos.length === 1 ? "" : "s"} waiting: ${preview}${extra}.`
+        : `You still have ${todos.length} thing${todos.length === 1 ? "" : "s"} on your list: ${preview}${extra}. No rush.`;
+    enqueueCompanionDialogue({
+      tag: "morning-todos",
+      text: line,
+      mood: "neutral",
+      action: "nod",
+      actionDur: 2.0,
+      speak: false,
+      isValid: () => !isSleepMode && activePersona === personaSnapshot,
+    });
+  }).catch(() => {});
+}
+
+window.addEventListener("keydown", () => {
+  lastKeystrokeAt = performance.now();
+  lastInteractionAt = performance.now();
+});
 
 ["click", "keydown", "submit"].forEach((ev) =>
   window.addEventListener(ev, () => {
@@ -5661,9 +6257,15 @@ setInterval(async () => {
         activePersona === "maomao"
           ? `…ねえ、充電が残り${bat.percent}パーセントよ。倒れる前に繋ぎなさい。`
           : `…ねえ、バッテリーが${bat.percent}パーセントだよ。寝ちゃう前に充電してね。`;
-      setBubble(line, "surprised", false);
-      triggerAction(activePersona === "jarvis" ? "pulse" : "tilt", 2.2);
-      if (voiceEnabled) speakSubtitled(line, jpLine, "surprised");
+      enqueueCompanionDialogue({
+        tag: "system",
+        text: line,
+        jp: jpLine,
+        mood: "surprised",
+        action: activePersona === "jarvis" ? "pulse" : "tilt",
+        actionDur: 2.2,
+        speak: true,
+      });
     } else if (bat && bat.charging) {
       lowBatWarned = false;
     }
@@ -5675,31 +6277,74 @@ setInterval(async () => {
   if (activePersona === "jarvis" && hr >= 0 && hr < 4 && !lateNightWarned && performance.now() > 60000) {
     lateNightWarned = true;
     const line = "It's past midnight, Lindo. Even Stark takes a break eventually.";
-    setBubble(line, "sleepy", false);
-    triggerAction("sleep", 2.6);
-    if (voiceEnabled) speakReply(line);
+    enqueueCompanionDialogue({
+      tag: "system",
+      text: line,
+      mood: "sleepy",
+      action: "sleep",
+      actionDur: 2.6,
+      speak: true,
+      isValid: () => activePersona === "jarvis",
+    });
+  }
+
+  // Situational session check-in (e.g., 90+ minutes continuously coding/working — never while typing!)
+  if (!isUserTypingActively() && !isDialogueInProgress() && window.frierenAPI?.getContext) {
+    try {
+      const ctx = await window.frierenAPI.getContext();
+      if (ctx?.appName && ["coding", "design", "docs", "terminal"].includes(ctx.category) && ctx.minutes >= 90) {
+        const nudgeKey = `${ctx.category}:${ctx.appName}:${Math.floor(ctx.minutes / 90)}`;
+        if (nudgeKey !== lastSessionNudgeKey) {
+          lastSessionNudgeKey = nudgeKey;
+          const nudgeLine = activePersona === "jarvis"
+            ? `You've been deep in ${ctx.appName} for about ${ctx.minutes} minutes, sir. Might be a good moment for water.`
+            : activePersona === "maomao"
+              ? `You've been staring at ${ctx.appName} for ${ctx.minutes} minutes. Drink some water before you wilt.`
+              : `You've been in ${ctx.appName} for ${ctx.minutes} minutes already. Want to stretch for a second?`;
+          const nudgeJp = activePersona === "maomao"
+            ? `もう${ctx.minutes}分も${ctx.appName}を見つめてるわよ。枯れる前に水を飲みなさい。`
+            : `もう${ctx.minutes}分も${ctx.appName}だね。ちょっと伸びでもする？`;
+          enqueueCompanionDialogue({
+            tag: "session-checkin",
+            text: nudgeLine,
+            jp: nudgeJp,
+            mood: "chill",
+            action: vrmaClips.has("stretch") ? "stretch" : "tilt",
+            actionDur: 3.6,
+            speak: true,
+            isValid: () => !isSleepMode && !focusPaused && !isUserTypingActively(),
+          });
+        }
+      }
+    } catch {
+      // Ignore context check error
+    }
   }
 }, 120000);
 
-// Dynamic music-meaning performance loop (rotates through the song's AI-matched animations!)
+// Dynamic music-meaning performance loop (keeps companion lively between milestones!)
 setInterval(() => {
-  if (
-    !isSpotifyPlaying ||
-    isSleepMode ||
-    focusPaused ||
-    isAudioPlaying ||
-    btnSend.disabled ||
-    actionTimer > 0 ||
-    manualListening
-  ) {
+  if (!isSpotifyPlaying || isCompanionBusyForMusicTalk() || actionTimer > 0) {
     return;
   }
+  const now = performance.now();
+  // Fallback timed thoughts if Spotify didn't provide track duration
+  if (currentSongDurationMs < 45000 && firedThoughtIdx < 2 && now - lastSongThoughtAt >= 24000) {
+    firedThoughtIdx += 1;
+    triggerSongThoughtMoment(firedThoughtIdx, false);
+    return;
+  }
+  if (now - lastSongMoveAt < 14000) return;
+  lastSongMoveAt = now;
   const pool = currentSongAnalysis?.actions?.length
     ? currentSongAnalysis.actions
     : (currentSongVibe && SONG_VIBES[currentSongVibe]?.actions) || ["dance"];
   const nextMove = pickDistinctAction(pool);
   triggerAction(nextMove, 4.8);
-}, 28000);
+}, 5000);
+
+// Smooth client-side song progress bar tick
+setInterval(updateNowPlayingProgressBar, 1000);
 
 // Gentle idle micro-life when quiet for > 90s (paused during Focus Mode games/OBS)
 setInterval(() => {
@@ -5745,8 +6390,8 @@ setInterval(async () => {
         const backEn = activePersona === "jarvis"
           ? "Welcome back, sir. Resuming active standby."
           : activePersona === "maomao"
-            ? "...Oh, you're back. Thought I'd have to brew smelling salts."
-            : "...Oh, you're back. Nice little nap.";
+            ? "You're back. Thought I'd have to brew smelling salts."
+            : "You're back. Nice little nap.";
         const backJp = activePersona === "maomao"
           ? "あら、戻ったのね。気付け薬を用意するところだったわ。"
           : "あ、おかえり。いいお昼寝だったよ。";
@@ -5798,13 +6443,17 @@ setInterval(async () => {
         : activePersona === "maomao"
           ? pickRandom(["bored", "armscrossed", "shrug"])
           : pickRandom(["bored", "stretch", "lookaround"]);
-      playChime("tilt", true);
-      setBubble(msgEn, "thinking", false);
-      triggerAction(act, 4.5);
-      if (voiceEnabled && !isAudioPlaying) {
-        stopSpeaking();
-        speakSubtitled(msgEn, msgJp, "thinking");
-      }
+      enqueueCompanionDialogue({
+        tag: "idle",
+        text: msgEn,
+        jp: msgJp,
+        mood: "thinking",
+        action: act,
+        actionDur: 4.5,
+        chime: "tilt",
+        chimeQuiet: true,
+        speak: true,
+      });
       return;
     }
 
@@ -5819,12 +6468,15 @@ setInterval(async () => {
       const msgJp = activePersona === "maomao"
         ? "もう1時間ね…分かったわ、戻るまで私も寝てる。"
         : "もう1時間か…戻るまで私も寝てるね。";
-      setBubble(msgEn, "sleepy", false);
-      triggerAction(activePersona === "jarvis" ? "sleep" : "sleepy", 3.6);
-      if (voiceEnabled && !isAudioPlaying) {
-        stopSpeaking();
-        speakSubtitled(msgEn, msgJp, "sleepy");
-      }
+      enqueueCompanionDialogue({
+        tag: "idle",
+        text: msgEn,
+        jp: msgJp,
+        mood: "sleepy",
+        action: activePersona === "jarvis" ? "sleep" : "sleepy",
+        actionDur: 3.6,
+        speak: true,
+      });
       setTimeout(() => {
         if (!idle60Warned || isSleepMode) return;
         autoIdleSleeping = true;
@@ -6377,5 +7029,276 @@ setInterval(updateClock, 15000);
     pollSpotifyNowPlaying();
   }
   refreshFocusState();
-  setInterval(pollSpotifyNowPlaying, 10000);
+  setInterval(pollSpotifyNowPlaying, 3500);
 })();
+
+// --- Gemini Live Free-Tier Bidirectional WebSocket Voice Mode (gemini-4-live) ---
+let liveModeActive = false;
+let liveMicStream = null;
+let liveMicCtx = null;
+let liveWorkletNode = null;
+let liveNextPlayTime = 0;
+let liveActiveSources = [];
+let liveTurnResetTimer = null;
+
+function setLiveUiState(active) {
+  liveModeActive = Boolean(active);
+  if (btnLive) {
+    btnLive.classList.toggle("active", liveModeActive);
+    btnLive.title = liveModeActive
+      ? "End Gemini Live voice call"
+      : "Gemini Live voice call (Free tier gemini-4-live)";
+  }
+  if (optLiveMode) optLiveMode.checked = liveModeActive;
+}
+
+function bytesToBase64(uint8) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < uint8.length; i += chunk) {
+    bin += String.fromCharCode(...uint8.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function stopLivePlayback() {
+  for (const src of liveActiveSources) {
+    try {
+      src.stop();
+      src.disconnect();
+    } catch {
+      // Already stopped
+    }
+  }
+  liveActiveSources = [];
+  liveNextPlayTime = 0;
+  if (liveTurnResetTimer) {
+    clearTimeout(liveTurnResetTimer);
+    liveTurnResetTimer = null;
+  }
+  if (liveModeActive) {
+    isAudioPlaying = false;
+    isSpeakingActive = false;
+    talkTimer = 0;
+  }
+}
+
+function scheduleLivePcm24k(b64) {
+  if (!b64 || isSleepMode) return;
+  try {
+    const ctx = ensureAudioContext();
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    const bin = atob(b64);
+    const sampleCount = Math.floor(bin.length / 2);
+    if (!sampleCount) return;
+    const pcm = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const lo = bin.charCodeAt(i * 2);
+      const hi = bin.charCodeAt(i * 2 + 1);
+      let s = (hi << 8) | lo;
+      if (s >= 0x8000) s -= 0x10000;
+      pcm[i] = s / 0x8000;
+    }
+    const audioBuf = ctx.createBuffer(1, sampleCount, 24000);
+    audioBuf.copyToChannel(pcm, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(analyser);
+
+    const startAt = Math.max(ctx.currentTime + 0.02, liveNextPlayTime || ctx.currentTime + 0.02);
+    src.start(startAt);
+    liveNextPlayTime = startAt + audioBuf.duration;
+    liveActiveSources.push(src);
+    isAudioPlaying = true;
+    isSpeakingActive = true;
+    talkTimer = Math.max(talkTimer, liveNextPlayTime - ctx.currentTime);
+    if (builtinAvatar) builtinAvatar.startTalking(audioBuf.duration);
+
+    src.onended = () => {
+      liveActiveSources = liveActiveSources.filter((s) => s !== src);
+      if (!liveActiveSources.length && liveNextPlayTime <= ctx.currentTime + 0.08) {
+        isAudioPlaying = false;
+        isSpeakingActive = false;
+        talkTimer = 0;
+        lastTtsEndedAt = performance.now();
+      }
+    };
+  } catch (err) {
+    console.warn("Live PCM playback error:", err);
+  }
+}
+
+async function stopLiveMic() {
+  if (liveWorkletNode) {
+    try { liveWorkletNode.port.onmessage = null; liveWorkletNode.disconnect(); } catch { /* ignore */ }
+    liveWorkletNode = null;
+  }
+  if (liveMicCtx) {
+    try { await liveMicCtx.close(); } catch { /* ignore */ }
+    liveMicCtx = null;
+  }
+  if (liveMicStream) {
+    liveMicStream.getTracks().forEach((t) => t.stop());
+    liveMicStream = null;
+  }
+}
+
+async function startLiveVoiceCall() {
+  if (liveModeActive) return;
+  if (isSleepMode) exitSleepMode(false);
+  stopSpeaking();
+  // Temporarily yield normal push-to-talk/wake mic so there's zero device conflict
+  manualListening = false;
+  conversationActive = false;
+  closeMicIfIdle();
+
+  setBubble(
+    activePersona === "jarvis" ? "Establishing Gemini Live audio link, sir..." : "Connecting Gemini Live...",
+    "thinking",
+    true
+  );
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch {
+    setLiveUiState(false);
+    setBubble("Couldn't access your microphone for Live mode.", "surprised", false);
+    return;
+  }
+
+  const res = await window.frierenAPI.liveStart();
+  if (!res?.ok) {
+    stream.getTracks().forEach((t) => t.stop());
+    setLiveUiState(false);
+    setBubble(`Live mode unavailable: ${res?.message || "connection error"}`, "sad", false);
+    return;
+  }
+
+  try {
+    liveMicStream = stream;
+    liveMicCtx = new (window.AudioContext || window.webkitAudioContext)();
+    await liveMicCtx.audioWorklet.addModule("./pcm-worklet.js");
+    const source = liveMicCtx.createMediaStreamSource(stream);
+    const worklet = new AudioWorkletNode(liveMicCtx, "pcm-16k-processor");
+    worklet.port.onmessage = (ev) => {
+      if (!liveModeActive || !ev.data) return;
+      const b64 = bytesToBase64(new Uint8Array(ev.data));
+      window.frierenAPI.liveSendAudio(b64);
+    };
+    source.connect(worklet);
+    // Do NOT connect worklet to destination (prevents mic feedback!)
+    liveWorkletNode = worklet;
+    setLiveUiState(true);
+    setBubble(
+      activePersona === "jarvis"
+        ? "Live link established, sir. Go ahead whenever you're ready."
+        : "Live voice connected. Go ahead and talk.",
+      "happy",
+      false
+    );
+    triggerAction("nod", 1.8);
+    playChime("wake", true);
+  } catch (err) {
+    await stopLiveMic();
+    await window.frierenAPI.liveStop();
+    setLiveUiState(false);
+    setBubble(`Live audio setup failed: ${String(err?.message || err).slice(0, 100)}`, "sad", false);
+  }
+}
+
+async function stopLiveVoiceCall(announce = true) {
+  const wasActive = liveModeActive || Boolean(liveMicStream);
+  setLiveUiState(false);
+  stopLivePlayback();
+  await stopLiveMic();
+  await window.frierenAPI.liveStop();
+  if (wasActive && announce && !isSleepMode) {
+    setBubble(
+      activePersona === "jarvis"
+        ? "Live link closed, sir. Standing by."
+        : "Live call ended. Talk anytime.",
+      "neutral",
+      false
+    );
+  }
+}
+
+if (btnLive) {
+  btnLive.addEventListener("click", () => {
+    if (liveModeActive) stopLiveVoiceCall(true);
+    else startLiveVoiceCall();
+  });
+}
+if (optLiveMode) {
+  optLiveMode.addEventListener("change", () => {
+    if (optLiveMode.checked && !liveModeActive) startLiveVoiceCall();
+    else if (!optLiveMode.checked && liveModeActive) stopLiveVoiceCall(true);
+  });
+}
+
+window.frierenAPI.onLiveState((st) => {
+  if (!st?.active && liveModeActive) {
+    setLiveUiState(false);
+    stopLivePlayback();
+    stopLiveMic();
+    if (st?.reason === "closed") {
+      setBubble(
+        activePersona === "jarvis"
+          ? "Live session timed out after inactivity, sir."
+          : "Live call paused after inactivity.",
+        "neutral",
+        false
+      );
+    }
+  }
+});
+window.frierenAPI.onLiveAudio((b64) => {
+  if (liveModeActive) scheduleLivePcm24k(b64);
+});
+window.frierenAPI.onLiveTranscript((payload) => {
+  if (!liveModeActive || !payload?.text) return;
+  if (payload.source === "user") {
+    transcriptPill.textContent = payload.text;
+    transcriptPill.classList.remove("hidden");
+  } else if (payload.source === "model") {
+    transcriptPill.classList.add("hidden");
+    setBubble(payload.text, activeMood || "neutral", false);
+  }
+});
+window.frierenAPI.onLiveInterrupted(() => {
+  stopLivePlayback();
+});
+window.frierenAPI.onLiveTurnComplete(() => {
+  if (liveTurnResetTimer) clearTimeout(liveTurnResetTimer);
+  liveTurnResetTimer = setTimeout(() => {
+    if (!liveActiveSources.length) {
+      isAudioPlaying = false;
+      isSpeakingActive = false;
+      talkTimer = 0;
+    }
+  }, 400);
+});
+window.frierenAPI.onLiveAction((payload) => {
+  if (!payload) return;
+  if (payload.mood) {
+    activeMood = payload.mood;
+    moodTag.textContent = payload.mood;
+    if (builtinAvatar) builtinAvatar.setMood(payload.mood);
+    if (jarvisCore) jarvisCore.setMood(payload.mood);
+  }
+  if (payload.action) triggerAction(payload.action, 2.8);
+});
+window.frierenAPI.onLiveError((msg) => {
+  if (!liveModeActive) return;
+  setBubble(
+    `Live error (${String(msg || "disconnected").slice(0, 80)}). Falling back to normal chat.`,
+    "sad",
+    false
+  );
+  setLiveUiState(false);
+  stopLivePlayback();
+  stopLiveMic();
+});

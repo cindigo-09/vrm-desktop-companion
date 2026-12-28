@@ -9,6 +9,8 @@ chat-history.json
 location-cache.json
 voiceprint.json
 song-vibes.json
+episodic-memory.json
+companion-state.json
 notes.txt
 models/*.vrm
 models/*.glb
