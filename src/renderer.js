@@ -1897,7 +1897,7 @@ function exitSleepMode(announce = true) {
       triggerAction("pulse", 1.8);
       if (voiceEnabled) speakReply(line, undefined, "happy");
     }
-  if (currentVrm && announce) {
+  } else if (currentVrm && announce) {
     // Mixamo get-up-from-bed -> dizzy wobble & brace settle -> drowsy recovery greeting
     if (vrmMixer && vrmaClips.has("gettingup")) {
       resetWakeCameraAndState();
